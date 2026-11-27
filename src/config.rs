@@ -1,0 +1,269 @@
+//! Configuration constants, defaults, and ~/.vibe/config.toml reading.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+/// Mistral Vibe version emulated in `User-Agent` and metadata.
+pub const VIBE_VERSION: &str = "3.1.5";
+
+/// Default Mistral API base URL (`vibe/core/config/_defaults.py`).
+pub const DEFAULT_MISTRAL_API_BASE: &str = "https://api.mistral.ai/v1";
+
+/// Default Mistral Console base URL (`vibe/core/config/_defaults.py`).
+pub const DEFAULT_CONSOLE_BASE_URL: &str = "https://console.mistral.ai";
+
+/// Default Mistral Vibe / Le Chat base URL (`vibe/core/config/_defaults.py`).
+pub const DEFAULT_VIBE_BASE_URL: &str = "https://chat.mistral.ai";
+
+/// Default Mistral API key environment variable name in upstream Mistral Vibe.
+pub const DEFAULT_MISTRAL_API_ENV_KEY: &str = "MISTRAL_API_KEY";
+
+/// Alternate env variable name supported by `miserable-proxy` (checked first alongside `MISTRAL_API_KEY`).
+pub const VIBE_PROXY_API_ENV_KEY: &str = "MISTRAL_VIBE_API_KEY";
+
+/// Default local listen host.
+pub const DEFAULT_LISTEN_HOST: &str = "127.0.0.1";
+
+/// Default local listen port.
+pub const DEFAULT_LISTEN_PORT: u16 = 8787;
+
+/// Default request timeout (matching Mistral Vibe's `DEFAULT_API_TIMEOUT = 720.0`).
+pub const DEFAULT_API_TIMEOUT_SECS: u64 = 720;
+
+/// Default stream idle timeout (matching Mistral Vibe's `DEFAULT_API_STREAM_IDLE_TIMEOUT = 300.0`).
+pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
+
+/// Default maximum total retry elapsed time (`DEFAULT_API_RETRY_MAX_ELAPSED_TIME = 300.0`).
+pub const DEFAULT_RETRY_MAX_ELAPSED_SECS: u64 = 300;
+
+/// Runtime configuration for the proxy server and CLI commands.
+#[derive(Debug, Clone)]
+pub struct ProxyConfig {
+    /// Upstream Mistral API base URL (e.g. `https://api.mistral.ai/v1`).
+    pub api_base: String,
+    /// Mistral console base URL for browser sign-in and `/api/vibe/whoami`.
+    pub console_base_url: String,
+    /// Mistral Vibe web URL (`https://chat.mistral.ai`).
+    pub vibe_base_url: String,
+    /// Optional explicit API key passed via CLI flag.
+    pub explicit_api_key: Option<String>,
+    /// Optional bearer token required from downstream clients (Pi) if set.
+    pub proxy_api_key: Option<String>,
+    /// Custom path to `.env` file (in addition to `./.env` and `$VIBE_HOME/.env`).
+    pub env_file: Option<PathBuf>,
+    /// Custom Mistral Vibe home directory (defaults to `$VIBE_HOME` or `~/.vibe`).
+    pub vibe_home: PathBuf,
+    /// Whether to force OIDC auth mode (`VIBE_CLI_OIDC_ENABLED=1`).
+    pub oidc_enabled: bool,
+    /// Overall HTTP request timeout.
+    pub timeout: Duration,
+    /// Per-chunk SSE stream idle timeout (`None` disables).
+    pub stream_idle_timeout: Option<Duration>,
+    /// Retry wall-clock budget (`Duration::ZERO` disables retries).
+    pub retry_max_elapsed: Duration,
+    /// Whether to normalize non-9-char `tool_call_id`s to 9 alphanumeric chars.
+    pub normalize_tool_call_ids: bool,
+    /// Optional model override applied when requests omit or match a placeholder model.
+    pub default_model: Option<String>,
+    /// Extra headers appended to upstream Mistral requests.
+    pub extra_headers: HashMap<String, String>,
+    /// Emulated Mistral Vibe User-Agent string.
+    pub user_agent: String,
+    /// Whether to use the OS trust store in addition to bundled Mozilla roots.
+    pub enable_system_trust_store: bool,
+    /// Optional override for `browser_auth_allow_origin_rewrite` (split-horizon console).
+    pub allow_origin_rewrite: bool,
+    /// When true, do not replace `api_base` from `/api/vibe/whoami`.
+    pub preserve_api_base: bool,
+}
+
+impl ProxyConfig {
+    /// Build a `ProxyConfig` using defaults, `$VIBE_HOME/config.toml` (if present), and env vars.
+    pub fn load_default() -> Self {
+        let vibe_home = resolve_vibe_home();
+        let vibe_toml = load_vibe_config_toml(&vibe_home);
+
+        let mut api_base = DEFAULT_MISTRAL_API_BASE.to_owned();
+        let mut console_base_url = DEFAULT_CONSOLE_BASE_URL.to_owned();
+        let mut vibe_base_url = DEFAULT_VIBE_BASE_URL.to_owned();
+        let mut extra_headers = HashMap::new();
+        let mut allow_origin_rewrite = false;
+        let mut preserve_api_base = false;
+        let mut enable_system_trust_store = false;
+
+        if let Some(cfg) = vibe_toml {
+            if let Some(url) = cfg.console_base_url.filter(|s| !s.trim().is_empty()) {
+                console_base_url = url;
+            }
+            if let Some(url) = cfg.vibe_base_url.filter(|s| !s.trim().is_empty()) {
+                vibe_base_url = url;
+            }
+            if let Some(flag) = cfg.enable_system_trust_store {
+                enable_system_trust_store = flag;
+            }
+            if let Some(provider) = cfg
+                .providers
+                .into_iter()
+                .find(|p| p.name == "mistral" || p.backend.as_deref() == Some("mistral"))
+            {
+                if let Some(base) = provider.api_base.filter(|s| !s.trim().is_empty()) {
+                    api_base = base;
+                }
+                if let Some(burl) = provider.browser_auth_base_url.filter(|s| !s.trim().is_empty())
+                {
+                    console_base_url = burl;
+                }
+                if let Some(flag) = provider.browser_auth_allow_origin_rewrite {
+                    allow_origin_rewrite = flag;
+                }
+                if let Some(flag) = provider.preserve_api_base {
+                    preserve_api_base = flag;
+                }
+                extra_headers.extend(provider.extra_headers);
+            }
+        }
+
+        if let Ok(env_base) = std::env::var("MISERABLE_PROXY_UPSTREAM") {
+            if !env_base.trim().is_empty() {
+                api_base = env_base;
+            }
+        }
+        if let Ok(env_console) = std::env::var("MISERABLE_PROXY_CONSOLE_URL")
+            .or_else(|_| std::env::var("VIBE_CUSTOM_CONSOLE_URL"))
+        {
+            if !env_console.trim().is_empty() {
+                console_base_url = env_console;
+            }
+        }
+
+        let oidc_enabled = std::env::var("VIBE_CLI_OIDC_ENABLED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+
+        Self {
+            api_base: api_base.trim_end_matches('/').to_owned(),
+            console_base_url: console_base_url.trim_end_matches('/').to_owned(),
+            vibe_base_url: vibe_base_url.trim_end_matches('/').to_owned(),
+            explicit_api_key: None,
+            proxy_api_key: std::env::var("MISERABLE_PROXY_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+            env_file: None,
+            vibe_home,
+            oidc_enabled,
+            timeout: Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
+            stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
+            retry_max_elapsed: Duration::from_secs(DEFAULT_RETRY_MAX_ELAPSED_SECS),
+            normalize_tool_call_ids: true,
+            default_model: None,
+            extra_headers,
+            user_agent: mistral_vibe_user_agent(),
+            enable_system_trust_store,
+            allow_origin_rewrite,
+            preserve_api_base,
+        }
+    }
+
+    /// Return the Mistral server origin without trailing `/v1` suffix (matching `_server_url_from_api_base`).
+    pub fn server_origin(&self) -> String {
+        server_origin_from_api_base(&self.api_base)
+    }
+
+    /// Return `{console_base_url}/api` for browser sign-in API calls.
+    pub fn browser_auth_api_base_url(&self) -> String {
+        format!("{}/api", self.console_base_url.trim_end_matches('/'))
+    }
+
+    /// Return the path to `$VIBE_HOME/.env`.
+    pub fn vibe_env_file(&self) -> PathBuf {
+        self.vibe_home.join(".env")
+    }
+}
+
+/// Format Mistral Vibe's native Mistral backend User-Agent (`mistral-client-python/Mistral-Vibe/{version}`).
+pub fn mistral_vibe_user_agent() -> String {
+    format!("mistral-client-python/Mistral-Vibe/{VIBE_VERSION}")
+}
+
+/// Strip a trailing `/vN...` segment from an `api_base` URL, returning the server origin.
+pub fn server_origin_from_api_base(api_base: &str) -> String {
+    let trimmed = api_base.trim_end_matches('/');
+    if let Ok(mut parsed) = url::Url::parse(trimmed) {
+        let path = parsed.path().to_owned();
+        if let Some(idx) = path.find("/v") {
+            let rest = &path[idx + 2..];
+            if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                let prefix = &path[..idx];
+                parsed.set_path(prefix);
+                return parsed.as_str().trim_end_matches('/').to_owned();
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Resolve `$VIBE_HOME` (defaulting to `~/.vibe`), matching `vibe/utils/vibe_home.py`.
+pub fn resolve_vibe_home() -> PathBuf {
+    if let Some(dir) = std::env::var_os("VIBE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".vibe")
+}
+
+/// Resolve the current user's home directory across Windows, macOS, and Linux.
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VibeConfigToml {
+    #[serde(default)]
+    console_base_url: Option<String>,
+    #[serde(default)]
+    vibe_base_url: Option<String>,
+    #[serde(default)]
+    enable_system_trust_store: Option<bool>,
+    #[serde(default)]
+    providers: Vec<VibeProviderToml>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VibeProviderToml {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    api_base: Option<String>,
+    #[serde(default)]
+    backend: Option<String>,
+    #[serde(default)]
+    browser_auth_base_url: Option<String>,
+    #[serde(default)]
+    browser_auth_allow_origin_rewrite: Option<bool>,
+    #[serde(default)]
+    preserve_api_base: Option<bool>,
+    #[serde(default)]
+    extra_headers: HashMap<String, String>,
+}
+
+fn load_vibe_config_toml(vibe_home: &Path) -> Option<VibeConfigToml> {
+    let path = vibe_home.join("config.toml");
+    let raw = std::fs::read_to_string(path).ok()?;
+    toml::from_str(&raw).ok()
+}
