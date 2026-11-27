@@ -1,5 +1,6 @@
 //! CLI entrypoint for `miserable-proxy`.
 
+use std::fmt as stdfmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
@@ -11,7 +12,9 @@ use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use miserable_proxy::{
-    accounts::{AccountPool, NewAccountInput, RoutingStrategy, UpdateAccountInput},
+    accounts::{
+        redact_proxy_url, AccountPool, NewAccountInput, RoutingStrategy, UpdateAccountInput,
+    },
     auth::{
         whoami::{derive_user_plan, sanitize_tenant_url},
         AuthManager, CredentialKind,
@@ -29,7 +32,7 @@ use miserable_proxy::{
     upstream::MistralUpstreamClient,
 };
 
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "miserable-proxy",
     version,
@@ -68,6 +71,21 @@ struct Cli {
     command: Command,
 }
 
+impl stdfmt::Debug for Cli {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("Cli")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("env_file", &self.env_file)
+            .field("accounts_file", &self.accounts_file)
+            .field("upstream", &self.upstream)
+            .field("console_url", &self.console_url)
+            .field("oidc", &self.oidc)
+            .field("verbose", &self.verbose)
+            .field("command", &self.command)
+            .finish()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the local OpenAI-compatible HTTP proxy server.
@@ -88,7 +106,7 @@ enum Command {
     Ui(UiArgs),
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 struct ServeArgs {
     /// Bind address (default: 127.0.0.1).
     #[arg(long, env = "MISERABLE_PROXY_HOST", default_value = DEFAULT_LISTEN_HOST)]
@@ -101,6 +119,10 @@ struct ServeArgs {
     /// Optional bearer token required from downstream clients (Pi) and Admin API.
     #[arg(long, env = "MISERABLE_PROXY_API_KEY")]
     proxy_api_key: Option<String>,
+
+    /// Explicitly allow binding to a non-loopback address without `--proxy-api-key`.
+    #[arg(long)]
+    allow_insecure_remote: bool,
 
     /// Default model used if a request supplies an empty model name.
     #[arg(long)]
@@ -123,7 +145,29 @@ struct ServeArgs {
     ui_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
+impl stdfmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field(
+                "proxy_api_key",
+                &self.proxy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("allow_insecure_remote", &self.allow_insecure_remote)
+            .field("default_model", &self.default_model)
+            .field("no_normalize_tool_ids", &self.no_normalize_tool_ids)
+            .field("timeout_secs", &self.timeout_secs)
+            .field(
+                "no_startup_catalog_refresh",
+                &self.no_startup_catalog_refresh,
+            )
+            .field("ui_dir", &self.ui_dir)
+            .finish()
+    }
+}
+
+#[derive(Args)]
 struct LoginArgs {
     /// Authenticate via Mistral Vibe browser PKCE sign-in (default if no other mode is passed).
     #[arg(long, conflicts_with_all = ["oidc_login", "set_api_key"])]
@@ -146,6 +190,21 @@ struct LoginArgs {
     save_env: Option<PathBuf>,
 }
 
+impl stdfmt::Debug for LoginArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("LoginArgs")
+            .field("browser", &self.browser)
+            .field("oidc_login", &self.oidc_login)
+            .field(
+                "set_api_key",
+                &self.set_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("no_browser", &self.no_browser)
+            .field("save_env", &self.save_env)
+            .finish()
+    }
+}
+
 #[derive(Debug, Args)]
 struct ModelsArgs {
     /// Output raw OpenAI /v1/models JSON.
@@ -153,7 +212,7 @@ struct ModelsArgs {
     json: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 struct PiConfigArgs {
     /// Provider key name in Pi's models.json.
     #[arg(long, default_value = "mistral-vibe")]
@@ -180,10 +239,31 @@ struct PiConfigArgs {
     path: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
+impl stdfmt::Debug for PiConfigArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("PiConfigArgs")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("dynamic", &self.dynamic)
+            .field("write", &self.write)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+#[derive(Args)]
 struct AccountsArgs {
     #[command(subcommand)]
     action: AccountCommand,
+}
+
+impl stdfmt::Debug for AccountsArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("AccountsArgs")
+            .field("action", &self.action)
+            .finish()
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -221,7 +301,7 @@ enum AccountCommand {
     },
 }
 
-#[derive(Debug, Args)]
+#[derive(Args)]
 struct AccountAddArgs {
     /// Human-readable label for this account.
     #[arg(long)]
@@ -252,7 +332,21 @@ struct AccountAddArgs {
     weight: u32,
 }
 
-#[derive(Debug, Args)]
+impl stdfmt::Debug for AccountAddArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("AccountAddArgs")
+            .field("label", &self.label)
+            .field("api_key", &"[REDACTED]")
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_url))
+            .field("api_base", &self.api_base)
+            .field("console_url", &self.console_url)
+            .field("priority", &self.priority)
+            .field("weight", &self.weight)
+            .finish()
+    }
+}
+
+#[derive(Args)]
 struct AccountSetProxyArgs {
     /// Account ID.
     id: String,
@@ -266,15 +360,42 @@ struct AccountSetProxyArgs {
     clear: bool,
 }
 
-#[derive(Debug, Args)]
+impl stdfmt::Debug for AccountSetProxyArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("AccountSetProxyArgs")
+            .field("id", &self.id)
+            .field("proxy", &self.proxy.as_deref().map(redact_proxy_url))
+            .field("clear", &self.clear)
+            .finish()
+    }
+}
+
+#[derive(Args)]
 struct UiArgs {
     /// Running miserable-proxy server URL.
     #[arg(long, default_value = "http://127.0.0.1:8787")]
     server: String,
 
+    /// Optional proxy bearer token forwarded to native `miserable-ui` via env (never argv).
+    #[arg(long, env = "MISERABLE_PROXY_API_KEY")]
+    proxy_api_key: Option<String>,
+
     /// Force opening the Web UI in the default browser instead of launching native `miserable-ui`.
     #[arg(long)]
     web: bool,
+}
+
+impl stdfmt::Debug for UiArgs {
+    fn fmt(&self, f: &mut stdfmt::Formatter<'_>) -> stdfmt::Result {
+        f.debug_struct("UiArgs")
+            .field("server", &self.server)
+            .field(
+                "proxy_api_key",
+                &self.proxy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("web", &self.web)
+            .finish()
+    }
 }
 
 #[tokio::main]
@@ -361,6 +482,18 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if let Some(proxy_key) = args.proxy_api_key.filter(|s| !s.trim().is_empty()) {
         config.proxy_api_key = Some(proxy_key);
     }
+
+    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
+        .parse()
+        .with_context(|| format!("invalid bind address {}:{}", args.host, args.port))?;
+
+    if !addr.ip().is_loopback() && config.proxy_api_key.is_none() && !args.allow_insecure_remote {
+        bail!(
+            "Refusing to bind to non-loopback address {addr} without authentication. \
+             Set `--proxy-api-key` / `MISERABLE_PROXY_API_KEY` or pass `--allow-insecure-remote` to override."
+        );
+    }
+
     if let Some(model) = args.default_model.filter(|s| !s.trim().is_empty()) {
         config.default_model = Some(model);
     }
@@ -425,15 +558,12 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
         config.enable_system_trust_store,
         true,
     )?;
-    let catalog = Arc::new(ModelCatalog::new(config.clone(), http));
+    let catalog = Arc::new(ModelCatalog::new(config.clone(), http)?);
     let upstream = Arc::new(MistralUpstreamClient::with_account_pool(
         config.clone(),
         Arc::clone(&accounts),
     )?);
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
-        .parse()
-        .with_context(|| format!("invalid bind address {}:{}", args.host, args.port))?;
     let listen_url = format!("http://{addr}");
 
     let state = Arc::new(AppState::new(
@@ -456,14 +586,14 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if !addr.ip().is_loopback() && config.proxy_api_key.is_none() {
         tracing::warn!(
             listen = %addr,
-            "binding to non-loopback address without --proxy-api-key; consider setting MISERABLE_PROXY_API_KEY"
+            "binding to non-loopback address without --proxy-api-key (--allow-insecure-remote set)"
         );
     }
 
     tracing::info!(
         listen = %addr,
         endpoint = %format!("{listen_url}/v1"),
-        ui = %format!("{listen_url}/ui"),
+        ui = %format!("{listen_url}/ui/"),
         upstream = %config.api_base,
         vibe_version = VIBE_VERSION,
         auth_required = config.proxy_api_key.is_some(),
@@ -572,7 +702,7 @@ async fn cmd_models(config: ProxyConfig, args: ModelsArgs) -> Result<()> {
         config.enable_system_trust_store,
         true,
     )?;
-    let catalog = ModelCatalog::new(config.clone(), http);
+    let catalog = ModelCatalog::new(config.clone(), http)?;
     refresh_catalog_best_effort(&config, &auth, &catalog).await;
 
     let models = catalog.list_models().await;
@@ -622,7 +752,7 @@ async fn cmd_pi_config(config: ProxyConfig, args: PiConfigArgs) -> Result<()> {
         config.enable_system_trust_store,
         true,
     )?;
-    let catalog = ModelCatalog::new(config.clone(), http);
+    let catalog = ModelCatalog::new(config.clone(), http)?;
     refresh_catalog_best_effort(&config, &auth, &catalog).await;
     let models = catalog.list_models().await;
 
@@ -810,11 +940,19 @@ fn cmd_ui(args: UiArgs) -> Result<()> {
                 "Launching native Rune dashboard `{}` (server: {server_base})...",
                 native_bin.display()
             );
-            ProcessCommand::new(&native_bin)
-                .arg("--server")
+            let mut cmd = ProcessCommand::new(&native_bin);
+            cmd.arg("--server")
                 .arg(server_base)
-                .env("MISERABLE_PROXY_SERVER", server_base)
-                .spawn()
+                .env("MISERABLE_PROXY_SERVER", server_base);
+            if let Some(key) = args
+                .proxy_api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                cmd.env("MISERABLE_PROXY_API_KEY", key);
+            }
+            cmd.spawn()
                 .with_context(|| format!("failed to launch `{}`", native_bin.display()))?;
             return Ok(());
         }
@@ -895,4 +1033,112 @@ fn truncate_col(s: &str, max_chars: usize) -> String {
     let mut out: String = chars[..max_chars - 1].iter().collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_arg_debug_impls_redact_all_secrets() {
+        let cli_serve = Cli::try_parse_from([
+            "miserable-proxy",
+            "--api-key",
+            "sk-cli-secret-1",
+            "serve",
+            "--proxy-api-key",
+            "sk-serve-secret-2",
+        ])
+        .expect("parse serve");
+        let dbg_serve = format!("{cli_serve:?}");
+        assert!(!dbg_serve.contains("sk-cli-secret-1"));
+        assert!(!dbg_serve.contains("sk-serve-secret-2"));
+        assert!(dbg_serve.contains("[REDACTED]"));
+
+        let cli_login = Cli::try_parse_from([
+            "miserable-proxy",
+            "login",
+            "--set-api-key",
+            "sk-login-secret-3",
+        ])
+        .expect("parse login");
+        let dbg_login = format!("{cli_login:?}");
+        assert!(!dbg_login.contains("sk-login-secret-3"));
+        assert!(dbg_login.contains("[REDACTED]"));
+
+        let cli_pi = Cli::try_parse_from([
+            "miserable-proxy",
+            "pi-config",
+            "--api-key",
+            "sk-pi-secret-4",
+        ])
+        .expect("parse pi-config");
+        let dbg_pi = format!("{cli_pi:?}");
+        assert!(!dbg_pi.contains("sk-pi-secret-4"));
+        assert!(dbg_pi.contains("[REDACTED]"));
+
+        let cli_add = Cli::try_parse_from([
+            "miserable-proxy",
+            "accounts",
+            "add",
+            "--label",
+            "A",
+            "--api-key",
+            "sk-acc-secret-5",
+            "--proxy",
+            "socks5h://alice:ProxySecret6@127.0.0.1:1080",
+        ])
+        .expect("parse accounts add");
+        let dbg_add = format!("{cli_add:?}");
+        assert!(!dbg_add.contains("sk-acc-secret-5"));
+        assert!(!dbg_add.contains("ProxySecret6"));
+        assert!(dbg_add.contains("socks5h://alice:***@127.0.0.1:1080"));
+
+        let cli_set_proxy = Cli::try_parse_from([
+            "miserable-proxy",
+            "accounts",
+            "set-proxy",
+            "acc_123",
+            "--proxy",
+            "http://bob:SetProxySecret7@127.0.0.1:8080",
+        ])
+        .expect("parse set-proxy");
+        let dbg_set_proxy = format!("{cli_set_proxy:?}");
+        assert!(!dbg_set_proxy.contains("SetProxySecret7"));
+        assert!(dbg_set_proxy.contains("http://bob:***@127.0.0.1:8080"));
+
+        let cli_ui = Cli::try_parse_from([
+            "miserable-proxy",
+            "ui",
+            "--proxy-api-key",
+            "sk-ui-secret-8",
+        ])
+        .expect("parse ui");
+        let dbg_ui = format!("{cli_ui:?}");
+        assert!(!dbg_ui.contains("sk-ui-secret-8"));
+        assert!(dbg_ui.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn cmd_serve_rejects_non_loopback_without_auth_or_override() {
+        let mut cfg = ProxyConfig::load_default();
+        cfg.proxy_api_key = None;
+        let args = ServeArgs {
+            host: "0.0.0.0".to_owned(),
+            port: 8787,
+            proxy_api_key: None,
+            allow_insecure_remote: false,
+            default_model: None,
+            no_normalize_tool_ids: false,
+            timeout_secs: None,
+            no_startup_catalog_refresh: true,
+            ui_dir: None,
+        };
+        let err = cmd_serve(cfg, args)
+            .await
+            .expect_err("non-loopback without auth must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--proxy-api-key"));
+        assert!(msg.contains("--allow-insecure-remote"));
+    }
 }

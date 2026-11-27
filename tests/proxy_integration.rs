@@ -399,7 +399,7 @@ async fn build_test_proxy(
 
     let auth = Arc::new(AuthManager::new(cfg.clone()).unwrap());
     let http = reqwest::Client::new();
-    let catalog = Arc::new(ModelCatalog::new(cfg.clone(), http));
+    let catalog = Arc::new(ModelCatalog::new(cfg.clone(), http).unwrap());
     let creds: Arc<dyn CredentialProvider> = Arc::new(StaticCreds("test-mistral-key".to_owned()));
     let upstream = Arc::new(MistralUpstreamClient::new(cfg.clone(), creds).unwrap());
     let accounts = Arc::new(AccountPool::empty(cfg.clone(), Arc::clone(&auth)));

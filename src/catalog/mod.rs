@@ -536,20 +536,19 @@ pub struct ModelCatalog {
 
 impl ModelCatalog {
     /// Create a new catalog seeded with built-in default models.
-    pub fn new(config: ProxyConfig, http: reqwest::Client) -> Self {
+    pub fn new(config: ProxyConfig, http: reqwest::Client) -> Result<Self, ProxyError> {
         let http_no_redirect = crate::auth::build_http_client(
             CATALOG_REQUEST_TIMEOUT,
             config.enable_system_trust_store,
             false,
-        )
-        .unwrap_or_else(|_| http.clone());
+        )?;
         let initial = CatalogState::from_models(builtin_default_models(), None);
-        Self {
+        Ok(Self {
             state: Arc::new(RwLock::new(initial)),
             config,
             http,
             http_no_redirect,
-        }
+        })
     }
 
     /// Return the configuration associated with this catalog.
@@ -578,7 +577,35 @@ impl ModelCatalog {
 
     /// Fetch `/model-catalog?surface=vibe-code` and `/models` using an explicit HTTP client
     /// (allowing per-account proxy routing and redirect policy).
+    ///
+    /// Fails open if network/HTTP errors occur, preserving the previous/built-in catalog.
     pub async fn refresh_with_client(
+        &self,
+        client: &reqwest::Client,
+        api_base: &str,
+        user_agent: &str,
+        headers: &[(String, String)],
+    ) -> Result<usize, ProxyError> {
+        match self
+            .refresh_with_client_strict(client, api_base, user_agent, headers)
+            .await
+        {
+            Ok(count) => Ok(count),
+            Err(_) => {
+                tracing::warn!(
+                    api_base = api_base.trim_end_matches('/'),
+                    "failed to refresh model catalog; keeping existing catalog"
+                );
+                let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+                Ok(guard.models.len())
+            }
+        }
+    }
+
+    /// Strict variant of [`Self::refresh_with_client`] that returns an error if neither
+    /// `/model-catalog` nor `/models` yielded any models (without altering the existing catalog),
+    /// enabling multi-account failover across pool candidates.
+    pub async fn refresh_with_client_strict(
         &self,
         client: &reqwest::Client,
         api_base: &str,
@@ -613,12 +640,9 @@ impl ModelCatalog {
         let merged = merge_catalog_and_v1_models(catalog_models, v1_models);
 
         if merged.is_empty() {
-            tracing::warn!(
-                api_base = base,
-                "failed to refresh model catalog; keeping existing catalog"
-            );
-            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            return Ok(guard.models.len());
+            return Err(ProxyError::UpstreamTransport(format!(
+                "model catalog refresh from `{base}` returned no models"
+            )));
         }
 
         let count = merged.len();
@@ -939,7 +963,8 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_resolves_aliases_and_merges() {
-        let catalog = ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new());
+        let catalog =
+            ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new()).expect("catalog");
         assert!(catalog.is_stale(Duration::from_secs(60)).await);
 
         let (canon, info) = catalog.resolve_model("mistral-large-latest").await;
@@ -1016,7 +1041,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let catalog = ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new());
+        let catalog =
+            ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new()).expect("catalog");
         let api_base = format!("http://{addr}/v1");
         let count = catalog
             .refresh_with_headers(

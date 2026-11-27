@@ -34,6 +34,10 @@ pub enum ProxyError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Too many concurrent requests or local rate limit exceeded.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     /// Upstream returned an HTTP error status.
     #[error("upstream error ({status}): {message}")]
     UpstreamHttp {
@@ -140,6 +144,18 @@ impl ProxyError {
                         error_type: "not_found_error".to_owned(),
                         param: None,
                         code: Some("not_found".to_owned()),
+                    },
+                },
+                None,
+            ),
+            Self::TooManyRequests(msg) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                OpenAiErrorEnvelope {
+                    error: OpenAiErrorBody {
+                        message: msg.clone(),
+                        error_type: "rate_limit_error".to_owned(),
+                        param: None,
+                        code: Some("rate_limit_exceeded".to_owned()),
                     },
                 },
                 None,

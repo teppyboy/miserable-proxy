@@ -435,7 +435,19 @@ impl MistralUpstreamClient {
                 let cred = match pool.resolve_account_credential(&selected, &url).await {
                     Ok(c) => c,
                     Err(err) => {
-                        pool.record_failure(&selected.id, None, None, true, err.to_string());
+                        let is_auth_error = matches!(
+                            err,
+                            ProxyError::AuthRequired(_)
+                                | ProxyError::AuthFailed(_)
+                                | ProxyError::UpstreamAuth { .. }
+                        );
+                        pool.record_failure(
+                            &selected.id,
+                            None,
+                            None,
+                            is_auth_error,
+                            err.to_string(),
+                        );
                         last_err = Some(err);
                         break;
                     }
@@ -490,11 +502,11 @@ impl MistralUpstreamClient {
                         let raw_body = response.text().await.unwrap_or_default();
                         let (message, error_type, code) = parse_upstream_error_body(&raw_body);
 
-                        // Client validation errors (400 / 422) must NOT penalize the account or fail over.
-                        if matches!(
-                            status,
-                            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-                        ) {
+                        // Non-retryable 4xx client errors (400, 404, 413, 422, etc.) must NOT
+                        // penalize healthy accounts or fail over.
+                        if status.is_client_error()
+                            && !matches!(status.as_u16(), 401 | 403 | 408 | 409 | 425 | 429)
+                        {
                             return Err(ProxyError::UpstreamHttp {
                                 status: status.as_u16(),
                                 message,
@@ -505,17 +517,18 @@ impl MistralUpstreamClient {
                         }
 
                         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            let is_auth_error = status == StatusCode::UNAUTHORIZED;
                             warn!(
                                 account_id = %selected.id,
                                 status = status.as_u16(),
                                 correlation_id = ?correlation_id,
-                                "account auth rejected; failing over to next healthy account"
+                                "account auth/access rejected; failing over to next healthy account"
                             );
                             pool.record_failure(
                                 &selected.id,
                                 Some(status.as_u16()),
                                 None,
-                                true,
+                                is_auth_error,
                                 message.clone(),
                             );
                             last_err = Some(ProxyError::UpstreamAuth {
@@ -653,11 +666,10 @@ impl MistralUpstreamClient {
                     let raw_body = response.text().await.unwrap_or_default();
                     let (message, error_type, code) = parse_upstream_error_body(&raw_body);
 
-                    // Do not penalize account on 400/422 client validation errors.
-                    if matches!(
-                        status,
-                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-                    ) {
+                    // Do not penalize account on non-retryable 4xx client errors (400, 404, 413, 422, etc.).
+                    if status.is_client_error()
+                        && !matches!(status.as_u16(), 401 | 403 | 408 | 409 | 425 | 429)
+                    {
                         return Err(ProxyError::UpstreamHttp {
                             status: status.as_u16(),
                             message,
@@ -668,11 +680,12 @@ impl MistralUpstreamClient {
                     }
 
                     if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                        let is_auth_error = status == StatusCode::UNAUTHORIZED;
                         pool.record_failure(
                             &selected.id,
                             Some(status.as_u16()),
                             None,
-                            true,
+                            is_auth_error,
                             message.clone(),
                         );
                         return Err(ProxyError::UpstreamAuth {

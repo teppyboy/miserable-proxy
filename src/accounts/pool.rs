@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -261,6 +261,7 @@ pub struct AccountPool {
     config: ProxyConfig,
     auth: Arc<AuthManager>,
     inner: RwLock<PoolInner>,
+    save_lock: Mutex<()>,
     rr_counter: AtomicUsize,
     client_cache: RwLock<HashMap<(Option<String>, bool), reqwest::Client>>,
 }
@@ -343,6 +344,7 @@ impl AccountPool {
                 routing_strategy,
                 entries,
             }),
+            save_lock: Mutex::new(()),
             rr_counter: AtomicUsize::new(0),
             client_cache: RwLock::new(HashMap::new()),
         }
@@ -361,6 +363,7 @@ impl AccountPool {
 
     /// Update the routing strategy and persist to `accounts.json`.
     pub fn set_routing_strategy(&self, strategy: RoutingStrategy) -> Result<(), ProxyError> {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let store_snapshot = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             guard.routing_strategy = strategy;
@@ -461,6 +464,7 @@ impl AccountPool {
             created_at: Utc::now().to_rfc3339(),
         };
 
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (summary, store_snapshot) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let entry = AccountEntry {
@@ -477,7 +481,9 @@ impl AccountPool {
         Ok(summary)
     }
 
-    /// Update fields on an existing account by `id`, persisting to `accounts.json`.
+    /// Update fields on an existing account by `id`, persisting to `accounts.json` when
+    /// persisted accounts are modified (ephemeral `.env`/env/keyring accounts stay ephemeral
+    /// unless a new `api_key` is explicitly supplied).
     pub fn update_account(
         &self,
         id: &str,
@@ -501,7 +507,8 @@ impl AccountPool {
             Some(raw) => Some(Some(validate_http_base_url(&raw, "console_base_url")?)),
         };
 
-        let (summary, store_snapshot) = {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (summary, store_snapshot, active_proxies) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let entry = guard
                 .entries
@@ -519,6 +526,7 @@ impl AccountPool {
                 entry.record.label = trimmed.to_owned();
             }
 
+            let mut promoted_to_store = false;
             if let Some(api_key) = patch.api_key {
                 let trimmed = api_key.trim();
                 if trimmed.is_empty() {
@@ -532,10 +540,25 @@ impl AccountPool {
                 entry.metrics.auth_failed = false;
                 entry.metrics.cooldown_until = None;
                 entry.metrics.last_error = None;
+                if !entry.record.is_persisted() {
+                    entry.record.source = "store".to_owned();
+                    promoted_to_store = true;
+                }
             }
 
             if let Some(proxy_opt) = validated_proxy {
-                entry.record.proxy_url = proxy_opt;
+                let keep_existing = match (&proxy_opt, entry.record.proxy_url.as_deref()) {
+                    (Some(new_url), Some(existing_url)) => {
+                        url::Url::parse(new_url)
+                            .ok()
+                            .is_some_and(|u| u.password() == Some("***"))
+                            && new_url.trim() == redact_proxy_url(existing_url)
+                    }
+                    _ => false,
+                };
+                if !keep_existing {
+                    entry.record.proxy_url = proxy_opt;
+                }
             }
             if let Some(api_opt) = validated_api_base {
                 entry.record.api_base = api_opt;
@@ -559,34 +582,61 @@ impl AccountPool {
                 entry.metrics.last_error = None;
             }
 
-            // Explicit edit promotes an ephemeral seeded record into the persisted store.
-            entry.record.source = "store".to_owned();
-
+            let is_persisted = entry.record.is_persisted();
             let summary = entry_to_summary(entry);
-            let snapshot = build_persisted_store_snapshot(&guard);
-            (summary, snapshot)
+            let snapshot = if is_persisted || promoted_to_store {
+                Some(build_persisted_store_snapshot(&guard))
+            } else {
+                None
+            };
+            let active_proxies: HashSet<String> = guard
+                .entries
+                .iter()
+                .filter_map(|e| e.record.proxy_url.clone())
+                .collect();
+            (summary, snapshot, active_proxies)
         };
 
-        save_store_atomic(&self.config.accounts_file, &store_snapshot)?;
+        if let Some(snapshot) = store_snapshot {
+            save_store_atomic(&self.config.accounts_file, &snapshot)?;
+        }
+        drop(_save_guard);
+        self.prune_unused_proxy_clients(&active_proxies);
         Ok(summary)
     }
 
     /// Delete an account by `id` and persist `accounts.json`.
     pub fn delete_account(&self, id: &str) -> Result<bool, ProxyError> {
-        let (removed_was_persisted, store_snapshot) = {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (removed_was_persisted, store_snapshot, active_proxies) = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let Some(pos) = guard.entries.iter().position(|e| e.record.id == id) else {
                 return Err(ProxyError::NotFound(format!("Account `{id}` not found")));
             };
             let removed = guard.entries.remove(pos);
             let snapshot = build_persisted_store_snapshot(&guard);
-            (removed.record.is_persisted(), snapshot)
+            let active_proxies: HashSet<String> = guard
+                .entries
+                .iter()
+                .filter_map(|e| e.record.proxy_url.clone())
+                .collect();
+            (removed.record.is_persisted(), snapshot, active_proxies)
         };
 
         if removed_was_persisted || self.config.accounts_file.exists() {
             save_store_atomic(&self.config.accounts_file, &store_snapshot)?;
         }
+        drop(_save_guard);
+        self.prune_unused_proxy_clients(&active_proxies);
         Ok(true)
+    }
+
+    fn prune_unused_proxy_clients(&self, active_proxies: &HashSet<String>) {
+        let mut cache = self.client_cache.write().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|(proxy_opt, _), _| match proxy_opt {
+            None => true,
+            Some(url) => active_proxies.contains(url),
+        });
     }
 
     /// Pick the highest-priority available account without advancing the round-robin counter
@@ -608,16 +658,31 @@ impl AccountPool {
         eligible.first().copied().map(entry_to_selected)
     }
 
+    /// Select ordered candidate accounts for background metadata operations (such as model
+    /// catalog refreshes) without advancing the round-robin counter.
+    pub fn peek_candidates(&self) -> Result<Vec<SelectedAccount>, ProxyError> {
+        self.select_candidates_inner(None, false)
+    }
+
     /// Select ordered candidate accounts for an outbound request.
     ///
     /// - When `requested_account` is `Some`, matches strictly by `id` or case-insensitive `label`.
     /// - Otherwise orders eligible enabled accounts by `routing_strategy`.
     /// - If all enabled accounts are in cooldown (and none are healthy), returns cooled-down
     ///   accounts ordered by soonest cooldown expiry as a last-resort fallback.
-    /// - If all enabled accounts have `auth_error`, returns `ProxyError::AuthFailed`.
+    /// - If all enabled accounts have `auth_error` and their cooldown has expired, allows them
+    ///   into last-resort fallback; otherwise returns `ProxyError::AuthFailed`.
     pub fn select_candidates(
         &self,
         requested_account: Option<&str>,
+    ) -> Result<Vec<SelectedAccount>, ProxyError> {
+        self.select_candidates_inner(requested_account, true)
+    }
+
+    fn select_candidates_inner(
+        &self,
+        requested_account: Option<&str>,
+        advance_rr: bool,
     ) -> Result<Vec<SelectedAccount>, ProxyError> {
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
 
@@ -655,9 +720,13 @@ impl AccountPool {
         let now = Instant::now();
         let mut eligible: Vec<&AccountEntry> = Vec::new();
         let mut cooled_down: Vec<(&AccountEntry, Instant)> = Vec::new();
+        let mut expired_auth_failed: Vec<&AccountEntry> = Vec::new();
 
         for entry in enabled {
             if entry.metrics.auth_failed {
+                if entry.metrics.cooldown_until.is_none_or(|until| now >= until) {
+                    expired_auth_failed.push(entry);
+                }
                 continue;
             }
             if let Some(until) = entry.metrics.cooldown_until {
@@ -679,7 +748,11 @@ impl AccountPool {
                             .then_with(|| a.record.created_at.cmp(&b.record.created_at))
                             .then_with(|| a.record.id.cmp(&b.record.id))
                     });
-                    select_weighted_round_robin(&eligible, &self.rr_counter)
+                    if advance_rr {
+                        select_weighted_round_robin(&eligible, &self.rr_counter)
+                    } else {
+                        eligible.into_iter().map(entry_to_selected).collect()
+                    }
                 }
                 RoutingStrategy::PriorityFailover => {
                     eligible.sort_by(|a, b| {
@@ -717,6 +790,20 @@ impl AccountPool {
             return Ok(cooled_down
                 .into_iter()
                 .map(|(entry, _)| entry_to_selected(entry))
+                .collect());
+        }
+
+        if !expired_auth_failed.is_empty() {
+            expired_auth_failed.sort_by(|a, b| {
+                a.record
+                    .priority
+                    .cmp(&b.record.priority)
+                    .then_with(|| a.record.created_at.cmp(&b.record.created_at))
+                    .then_with(|| a.record.id.cmp(&b.record.id))
+            });
+            return Ok(expired_auth_failed
+                .into_iter()
+                .map(entry_to_selected)
                 .collect());
         }
 
@@ -816,7 +903,7 @@ impl AccountPool {
             entry.metrics.last_status_code = status_code;
             entry.metrics.last_error = Some(message);
 
-            let cooldown = if is_auth_error || matches!(status_code, Some(401 | 403)) {
+            let cooldown = if is_auth_error || status_code == Some(401) {
                 entry.metrics.auth_failed = true;
                 AUTH_ERROR_COOLDOWN
             } else if status_code == Some(429) {
@@ -935,7 +1022,13 @@ impl AccountPool {
             }
             Ok(Err(ProxyError::UpstreamAuth { status, message })) => {
                 let latency_ms = started.elapsed().as_millis() as u64;
-                self.record_failure(&selected.id, Some(status), None, true, message.clone());
+                self.record_failure(
+                    &selected.id,
+                    Some(status),
+                    None,
+                    status == 401,
+                    message.clone(),
+                );
                 let account = self
                     .get_summary(&selected.id)
                     .ok_or_else(|| ProxyError::NotFound(format!("Account `{id}` not found")))?;
@@ -997,7 +1090,7 @@ impl AccountPool {
                 } else {
                     let body = resp.text().await.unwrap_or_default();
                     let (msg, _, _) = parse_upstream_error_body(&body);
-                    let is_auth = matches!(status.as_u16(), 401 | 403);
+                    let is_auth = status.as_u16() == 401;
                     self.record_failure(
                         &selected.id,
                         Some(status.as_u16()),
@@ -1046,6 +1139,7 @@ impl AccountPool {
         workspace_name: Option<String>,
         email: Option<String>,
     ) {
+        let _save_guard = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
         let persist_snapshot = {
             let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = guard.entries.iter_mut().find(|e| e.record.id == id) else {
@@ -1442,6 +1536,134 @@ mod tests {
         let saved = std::fs::read_to_string(&cfg_explicit.accounts_file).expect("read saved");
         assert!(!saved.contains("sk-ephemeral-seed-99999"));
         assert!(!saved.contains("sk-dotenv-secret-do-not-save"));
+
+        // Toggling or editing an ephemeral account without a new api_key must NOT leak its secret to disk!
+        let toggled = pool
+            .update_account(
+                "default",
+                UpdateAccountInput {
+                    enabled: Some(false),
+                    label: Some("Toggled Ephemeral".to_owned()),
+                    ..UpdateAccountInput::default()
+                },
+            )
+            .expect("toggle ephemeral");
+        assert!(!toggled.enabled);
+        assert_eq!(toggled.source, "env_seed");
+        let saved_after_toggle =
+            std::fs::read_to_string(&cfg_explicit.accounts_file).expect("read saved");
+        assert!(!saved_after_toggle.contains("sk-ephemeral-seed-99999"));
+        assert!(!saved_after_toggle.contains("Toggled Ephemeral"));
+
+        // Explicitly supplying a new api_key promotes the account to the persisted store.
+        let promoted = pool
+            .update_account(
+                "default",
+                UpdateAccountInput {
+                    api_key: Some("sk-explicit-new-persisted-key".to_owned()),
+                    ..UpdateAccountInput::default()
+                },
+            )
+            .expect("promote ephemeral");
+        assert_eq!(promoted.source, "store");
+        let saved_after_promote =
+            std::fs::read_to_string(&cfg_explicit.accounts_file).expect("read saved");
+        assert!(saved_after_promote.contains("sk-explicit-new-persisted-key"));
+        assert!(!saved_after_promote.contains("sk-ephemeral-seed-99999"));
         drop(auth);
+    }
+
+    #[test]
+    fn redacted_proxy_password_update_preserves_real_password_and_prunes_client_cache() {
+        let (_dir, pool) = test_pool_with_temp_store();
+        let real_proxy = "socks5h://alice:RealSecretPass42@127.0.0.1:1080";
+        let acc = pool
+            .add_account(NewAccountInput {
+                label: "Proxied".to_owned(),
+                api_key: "sk-proxied-1111111111".to_owned(),
+                proxy_url: Some(real_proxy.to_owned()),
+                api_base: None,
+                console_base_url: None,
+                priority: Some(10),
+                weight: Some(1),
+                enabled: Some(true),
+                plan: None,
+                workspace_name: None,
+                email: None,
+            })
+            .expect("add");
+
+        // Warm client cache for this proxy.
+        let _ = pool.http_client_for(Some(real_proxy), true).expect("client");
+        assert!(pool
+            .client_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(Some(real_proxy.to_owned()), true)));
+
+        // Re-submitting the redacted display URL must keep the real password intact.
+        let redacted = acc.proxy_url_display.clone().expect("redacted display");
+        assert_eq!(redacted, "socks5h://alice:***@127.0.0.1:1080");
+        pool.update_account(
+            &acc.id,
+            UpdateAccountInput {
+                proxy_url: Some(redacted),
+                ..UpdateAccountInput::default()
+            },
+        )
+        .expect("update with redacted");
+
+        let selected = pool.select_candidates(Some(&acc.id)).expect("select");
+        assert_eq!(selected[0].proxy_url.as_deref(), Some(real_proxy));
+
+        // Clearing proxy removes the old proxy entry from client_cache.
+        pool.update_account(
+            &acc.id,
+            UpdateAccountInput {
+                proxy_url: Some(String::new()),
+                ..UpdateAccountInput::default()
+            },
+        )
+        .expect("clear proxy");
+        assert!(!pool
+            .client_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&(Some(real_proxy.to_owned()), true)));
+    }
+
+    #[test]
+    fn auth_failed_account_recovers_as_last_resort_after_cooldown_expiry() {
+        let (_dir, pool) = test_pool_with_temp_store();
+        let a = pool
+            .add_account(make_input("Solo", "sk-solo-1111111111", 10, 1))
+            .expect("add");
+
+        pool.record_failure(&a.id, Some(401), None, true, "unauthorized".to_owned());
+        assert_eq!(pool.get_summary(&a.id).expect("summary").health, "auth_error");
+        // While active cooldown has not expired, selection returns AuthFailed.
+        assert!(matches!(
+            pool.select_candidates(None),
+            Err(ProxyError::AuthFailed(_))
+        ));
+
+        // Simulate cooldown expiry: account becomes eligible as last-resort fallback.
+        {
+            let mut guard = pool.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.entries[0].metrics.cooldown_until =
+                Instant::now().checked_sub(Duration::from_secs(1));
+        }
+
+        let fallback = pool
+            .select_candidates(None)
+            .expect("expired auth_failed should enter last-resort fallback");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, a.id);
+
+        // Recording success clears auth_failed and restores healthy status.
+        pool.record_success(&a.id, 15, 200, 10, 5);
+        let recovered = pool.get_summary(&a.id).expect("recovered");
+        assert_eq!(recovered.health, "healthy");
+        assert_eq!(recovered.cooldown_remaining_secs, 0);
     }
 }

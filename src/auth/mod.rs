@@ -370,7 +370,7 @@ impl AuthManager {
     ) -> Result<LoginOutcome, ProxyError> {
         let cfg = &self.inner.config;
         let client = browser_sign_in::BrowserSignInClient::new(
-            self.inner.http_client.clone(),
+            self.inner.no_redirect_http_client.clone(),
             cfg.console_base_url.clone(),
             cfg.user_agent.clone(),
             cfg.allow_origin_rewrite,

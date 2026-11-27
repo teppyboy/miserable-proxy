@@ -385,6 +385,48 @@ fn platform_delete(service: &str, account: &str) -> Result<bool, ProxyError> {
 // macOS backend (/usr/bin/security)
 // ---------------------------------------------------------------------------
 
+/// Safely quote a single argument for `/usr/bin/security -i` interactive stdin commands.
+///
+/// Rejects NUL and newline/CR characters (which could split commands in interactive mode)
+/// and escapes backslashes and double quotes inside double quotes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn quote_macos_security_arg(arg: &str) -> Result<String, ProxyError> {
+    if arg.contains('\0') || arg.contains('\n') || arg.contains('\r') {
+        return Err(ProxyError::Config(
+            "macOS Keychain argument must not contain newline, carriage return, or NUL characters"
+                .to_owned(),
+        ));
+    }
+
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Format an `add-generic-password` command for `/usr/bin/security -i` stdin so the secret
+/// value is never exposed in process `argv` and Keychain ACLs remain enforced (no `-A`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn format_macos_security_add_command(
+    service: &str,
+    account: &str,
+    value: &str,
+) -> Result<String, ProxyError> {
+    let q_service = quote_macos_security_arg(service)?;
+    let q_account = quote_macos_security_arg(account)?;
+    let q_value = quote_macos_security_arg(value)?;
+    Ok(format!(
+        "add-generic-password -U -s {q_service} -a {q_account} -w {q_value}\n"
+    ))
+}
+
 #[cfg(target_os = "macos")]
 fn platform_get(service: &str, account: &str) -> Result<Option<String>, ProxyError> {
     let output = std::process::Command::new("/usr/bin/security")
@@ -419,20 +461,30 @@ fn platform_get(service: &str, account: &str) -> Result<Option<String>, ProxyErr
 
 #[cfg(target_os = "macos")]
 fn platform_set(service: &str, account: &str, value: &str) -> Result<(), ProxyError> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
-            "-U",
-            "-A",
-            "-s",
-            service,
-            "-a",
-            account,
-            "-w",
-            value,
-        ])
-        .output()
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let cmd_line = format_macos_security_add_command(service, account, value)?;
+
+    let mut child = std::process::Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| ProxyError::Config(format!("Failed to invoke /usr/bin/security: {err}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cmd_line.as_bytes()).map_err(|err| {
+            ProxyError::Config(format!(
+                "Failed to write command to /usr/bin/security stdin: {err}"
+            ))
+        })?;
+    }
+
+    let output = child.wait_with_output().map_err(|err| {
+        ProxyError::Config(format!("Failed waiting for /usr/bin/security: {err}"))
+    })?;
 
     if output.status.success() {
         return Ok(());
@@ -536,5 +588,32 @@ mod tests {
             Some(v) => std::env::set_var("VIBE_TEST_DISABLE_KEYRING", v),
             None => std::env::remove_var("VIBE_TEST_DISABLE_KEYRING"),
         }
+    }
+
+    #[test]
+    fn macos_security_stdin_command_quotes_safely_and_omits_permissive_acl_flag() {
+        let cmd = format_macos_security_add_command(
+            "ai.mistral.vibe",
+            "MISTRAL_API_KEY",
+            r#"sk-test "quoted" \backslash $var"#,
+        )
+        .expect("format command");
+
+        assert!(cmd.starts_with("add-generic-password -U -s "));
+        assert!(
+            !cmd.contains(" -A "),
+            "must not pass -A permissive ACL flag: {cmd}"
+        );
+        assert!(cmd.ends_with('\n'));
+        assert_eq!(
+            cmd,
+            "add-generic-password -U -s \"ai.mistral.vibe\" -a \"MISTRAL_API_KEY\" -w \"sk-test \\\"quoted\\\" \\\\backslash $var\"\n"
+        );
+
+        // Newlines, carriage returns, and NUL bytes must be rejected to prevent command splitting.
+        assert!(format_macos_security_add_command("svc", "acc", "line1\nadd-generic-password").is_err());
+        assert!(format_macos_security_add_command("svc", "acc", "line1\rline2").is_err());
+        assert!(format_macos_security_add_command("svc\0bad", "acc", "val").is_err());
+        assert!(format_macos_security_add_command("svc", "acc\nbad", "val").is_err());
     }
 }
