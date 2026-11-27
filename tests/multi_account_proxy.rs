@@ -1034,10 +1034,24 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
     assert_eq!(del_json["deleted"], true);
     assert_eq!(del_json["id"], acc_id);
 
-    // 11. Static /ui serving + Content-Type + path traversal rejection (unprotected so browser can load UI!)
-    let ui_index = app
+    // 11. Static /ui redirect & /ui/ serving + Content-Type + path traversal rejection (unprotected so browser can load UI!)
+    let ui_redirect = app
         .clone()
         .oneshot(Request::get("/ui").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ui_redirect.status(), StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(
+        ui_redirect
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("/ui/")
+    );
+
+    let ui_index = app
+        .clone()
+        .oneshot(Request::get("/ui/").body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(ui_index.status(), StatusCode::OK);

@@ -802,7 +802,7 @@ async fn cmd_accounts(config: ProxyConfig, args: AccountsArgs) -> Result<()> {
 
 fn cmd_ui(args: UiArgs) -> Result<()> {
     let server_base = args.server.trim().trim_end_matches('/');
-    let ui_url = format!("{server_base}/ui");
+    let ui_url = format!("{server_base}/ui/");
 
     if !args.web {
         if let Some(native_bin) = find_native_ui_binary() {
@@ -839,6 +839,35 @@ fn find_native_ui_binary() -> Option<PathBuf> {
             let sibling = dir.join(bin_name);
             if sibling.is_file() {
                 return Some(sibling);
+            }
+            // When launched via `cargo run` from target/debug or target/release, also check
+            // sibling workspace crate `crates/miserable-ui/target/{release,debug}/miserable-ui`.
+            if let Some(repo_root) = dir.parent().and_then(|p| p.parent()) {
+                for profile in ["release", "debug"] {
+                    let ws_bin = repo_root
+                        .join("crates")
+                        .join("miserable-ui")
+                        .join("target")
+                        .join(profile)
+                        .join(bin_name);
+                    if ws_bin.is_file() {
+                        return Some(ws_bin);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for profile in ["release", "debug"] {
+            let ws_bin = cwd
+                .join("crates")
+                .join("miserable-ui")
+                .join("target")
+                .join(profile)
+                .join(bin_name);
+            if ws_bin.is_file() {
+                return Some(ws_bin);
             }
         }
     }

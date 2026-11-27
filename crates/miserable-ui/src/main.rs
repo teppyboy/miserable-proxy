@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
 
 fn main() {
-    miserable_ui::start();
+    miserable_ui_lib::start();
 }

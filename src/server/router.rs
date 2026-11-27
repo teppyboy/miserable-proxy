@@ -64,7 +64,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(routes::health))
         .route("/health", get(routes::health))
         .route("/api/admin/auth-status", get(admin::auth_status))
-        .route("/ui", get(admin::serve_ui_index))
+        .route("/ui", get(|| async { axum::response::Redirect::permanent("/ui/") }))
         .route("/ui/", get(admin::serve_ui_index))
         .route("/ui/{*path}", get(admin::serve_ui_asset))
         .merge(protected)

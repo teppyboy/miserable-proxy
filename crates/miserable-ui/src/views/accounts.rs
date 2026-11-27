@@ -197,11 +197,14 @@ fn build_empty_state(t: &ConsoleTheme) -> El {
 
 fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> El {
     let health_lower = acc.health.to_ascii_lowercase();
+    let active_cooldown = acc.cooldown_remaining_secs.filter(|&secs| secs > 0);
     let (dot_color, is_degraded) = if !acc.enabled {
         (t.ink_faint, false)
     } else if health_lower == "healthy" {
         (t.ok, false)
-    } else if health_lower == "cooldown" || acc.cooldown_remaining_secs.is_some() {
+    } else if health_lower == "untested" && active_cooldown.is_none() {
+        (t.info, false)
+    } else if health_lower == "cooldown" || active_cooldown.is_some() {
         (t.warn, true)
     } else {
         (t.err, true)
@@ -234,9 +237,11 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
 
     if !acc.source.trim().is_empty() {
         let source_label = match acc.source.as_str() {
-            "browser_pkce" => "PKCE",
-            "env_import" => "ENV",
-            "manual" => "Manual",
+            "browser_pkce" | "browser_login" => "PKCE",
+            "env_seed" | "env_import" => "ENV",
+            "dotenv_seed" => ".env",
+            "keyring_seed" => "Keyring",
+            "store" | "manual" => "Manual",
             other => other,
         };
         top_line = top_line.child(pill(
@@ -332,13 +337,13 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
         .child(meta_line);
 
     if is_degraded || acc.last_error.is_some() {
-        let detail = match (acc.cooldown_remaining_secs, &acc.last_error) {
+        let detail = match (active_cooldown, &acc.last_error) {
             (Some(secs), Some(err)) => format!("Cooldown {secs}s · {err}"),
             (Some(secs), None) => format!("Cooldown {secs}s"),
             (None, Some(err)) => err.clone(),
             (None, None) => format!("Status: {}", acc.health),
         };
-        let (strip_bg, strip_fg) = if acc.cooldown_remaining_secs.is_some() {
+        let (strip_bg, strip_fg) = if active_cooldown.is_some() {
             (t.warn_bg, t.warn)
         } else {
             (t.err_bg, t.err)

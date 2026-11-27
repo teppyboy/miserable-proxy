@@ -9,7 +9,7 @@ license = "Apache-2.0"
 description = "Native desktop and WebAssembly management console for miserable-proxy built with Rune."
 
 [lib]
-name = "miserable_ui"
+name = "miserable_ui_lib"
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]

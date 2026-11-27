@@ -37,7 +37,7 @@ pub struct AccountSummary {
     pub label: String,
     pub kind: String,
     pub enabled: bool,
-    pub priority: i32,
+    pub priority: u32,
     pub weight: u32,
     pub key_preview: String,
     pub proxy_url_display: Option<String>,
@@ -78,7 +78,7 @@ pub struct CreateAccountRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<i32>,
+    pub priority: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,7 +98,7 @@ pub struct UpdateAccountRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<i32>,
+    pub priority: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weight: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

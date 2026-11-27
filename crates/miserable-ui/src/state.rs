@@ -137,6 +137,9 @@ pub struct AccountForm {
     pub label: TextEdit,
     pub api_key: TextEdit,
     pub proxy_url: TextEdit,
+    /// Redacted proxy display string loaded when opening Edit, used to avoid overwriting
+    /// stored proxy credentials with literal `***` when the user leaves the proxy field untouched.
+    pub initial_proxy_display: Option<String>,
     pub api_base: TextEdit,
     pub console_base_url: TextEdit,
     pub priority: TextEdit,
@@ -153,6 +156,7 @@ impl AccountForm {
             label: TextEdit::new(""),
             api_key: TextEdit::new(""),
             proxy_url: TextEdit::new(""),
+            initial_proxy_display: None,
             api_base: TextEdit::new(""),
             console_base_url: TextEdit::new(""),
             priority: TextEdit::new("100"),
@@ -164,11 +168,13 @@ impl AccountForm {
     }
 
     pub fn new_edit(account: &AccountSummary) -> Self {
+        let initial_proxy = account.proxy_url_display.clone();
         Self {
             mode: AccountDialogMode::Edit(account.id.clone()),
             label: TextEdit::new(&account.label),
             api_key: TextEdit::new(""),
-            proxy_url: TextEdit::new(account.proxy_url_display.as_deref().unwrap_or("")),
+            proxy_url: TextEdit::new(initial_proxy.as_deref().unwrap_or("")),
+            initial_proxy_display: initial_proxy,
             api_base: TextEdit::new(account.api_base.as_deref().unwrap_or("")),
             console_base_url: TextEdit::new(account.console_base_url.as_deref().unwrap_or("")),
             priority: TextEdit::new(account.priority.to_string()),
@@ -886,7 +892,7 @@ impl AppState {
         );
     }
 
-    pub fn validate_account_form(form: &AccountForm) -> Result<(i32, u32), String> {
+    pub fn validate_account_form(form: &AccountForm) -> Result<(u32, u32), String> {
         let label = form.label.text.trim();
         if label.is_empty() {
             return Err("Label is required.".into());
@@ -918,8 +924,8 @@ impl AppState {
             form.priority
                 .text
                 .trim()
-                .parse::<i32>()
-                .map_err(|_| "Priority must be a whole integer (e.g. 100).".to_owned())?
+                .parse::<u32>()
+                .map_err(|_| "Priority must be a non-negative integer (e.g. 100).".to_owned())?
         };
         let weight = if form.weight.text.trim().is_empty() {
             1
@@ -955,6 +961,7 @@ impl AppState {
         let label = form.label.text.trim().to_owned();
         let api_key = form.api_key.text.trim().to_owned();
         let proxy_url = form.proxy_url.text.trim().to_owned();
+        let initial_proxy_display = form.initial_proxy_display.clone();
         let api_base = form.api_base.text.trim().to_owned();
         let console_base_url = form.console_base_url.text.trim().to_owned();
         let enabled = form.enabled;
@@ -1051,10 +1058,15 @@ impl AppState {
                 );
             }
             AccountDialogMode::Edit(id) => {
+                let proxy_unchanged = initial_proxy_display
+                    .as_deref()
+                    .map(str::trim)
+                    == Some(proxy_url.as_str())
+                    && !proxy_url.is_empty();
                 let req = UpdateAccountRequest {
                     label: Some(label.clone()),
                     api_key: (!api_key.is_empty()).then_some(api_key),
-                    proxy_url: Some(proxy_url),
+                    proxy_url: if proxy_unchanged { None } else { Some(proxy_url) },
                     api_base: Some(api_base),
                     console_base_url: (!console_base_url.is_empty()).then_some(console_base_url),
                     priority: Some(priority),
@@ -1263,7 +1275,11 @@ impl AppState {
         self.overview.accounts_healthy = self
             .accounts
             .iter()
-            .filter(|a| a.enabled && a.health.eq_ignore_ascii_case("healthy"))
+            .filter(|a| {
+                a.enabled
+                    && (a.health.eq_ignore_ascii_case("healthy")
+                        || a.health.eq_ignore_ascii_case("untested"))
+            })
             .count();
     }
 

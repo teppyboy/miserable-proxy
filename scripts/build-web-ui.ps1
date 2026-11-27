@@ -67,7 +67,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 $Meta = $MetaJson | ConvertFrom-Json
 $TargetDir = $Meta.target_directory
-$WasmArtifact = Join-Path $TargetDir "wasm32-unknown-unknown\$Profile\miserable_ui.wasm"
+$WasmArtifact = Join-Path $TargetDir "wasm32-unknown-unknown\$Profile\miserable_ui_lib.wasm"
 
 if (-not (Test-Path $WasmArtifact)) {
     throw "Expected wasm artifact missing at $WasmArtifact"
