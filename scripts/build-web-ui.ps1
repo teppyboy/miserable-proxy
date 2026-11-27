@@ -197,7 +197,7 @@ if (-not $NoHtml) {
 </style>
 </head>
 <body>
-<div id="status">Loading Miserable Proxy…</div>
+<div id="status">Loading Miserable Proxy&hellip;</div>
 <script type="module">
 import init from './app.js';
 try {

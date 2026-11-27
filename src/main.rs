@@ -478,14 +478,26 @@ async fn refresh_catalog_best_effort(
     }
 }
 
+fn parse_bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    format!("{trimmed}:{port}")
+        .parse::<SocketAddr>()
+        .with_context(|| format!("invalid bind address {host}:{port}"))
+}
+
 async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if let Some(proxy_key) = args.proxy_api_key.filter(|s| !s.trim().is_empty()) {
         config.proxy_api_key = Some(proxy_key);
     }
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
-        .parse()
-        .with_context(|| format!("invalid bind address {}:{}", args.host, args.port))?;
+    let addr = parse_bind_addr(&args.host, args.port)?;
 
     if !addr.ip().is_loopback() && config.proxy_api_key.is_none() && !args.allow_insecure_remote {
         bail!(
@@ -1140,5 +1152,33 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--proxy-api-key"));
         assert!(msg.contains("--allow-insecure-remote"));
+    }
+
+    #[test]
+    fn parse_bind_addr_handles_ipv4_and_bracketed_or_unbracketed_ipv6() {
+        assert_eq!(
+            parse_bind_addr("127.0.0.1", 8787).expect("ipv4 loopback"),
+            "127.0.0.1:8787".parse::<SocketAddr>().expect("expected")
+        );
+        assert_eq!(
+            parse_bind_addr("0.0.0.0", 8787).expect("ipv4 wildcard"),
+            "0.0.0.0:8787".parse::<SocketAddr>().expect("expected")
+        );
+        assert_eq!(
+            parse_bind_addr("::1", 8787).expect("unbracketed ipv6 loopback"),
+            "[::1]:8787".parse::<SocketAddr>().expect("expected")
+        );
+        assert_eq!(
+            parse_bind_addr("[::1]", 8787).expect("bracketed ipv6 loopback"),
+            "[::1]:8787".parse::<SocketAddr>().expect("expected")
+        );
+        assert_eq!(
+            parse_bind_addr("::", 8787).expect("unbracketed ipv6 wildcard"),
+            "[::]:8787".parse::<SocketAddr>().expect("expected")
+        );
+        assert_eq!(
+            parse_bind_addr("[::]", 8787).expect("bracketed ipv6 wildcard"),
+            "[::]:8787".parse::<SocketAddr>().expect("expected")
+        );
     }
 }

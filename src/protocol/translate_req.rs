@@ -287,7 +287,8 @@ fn translate_assistant_message(
     let mut translated_tool_calls = Vec::new();
     if let Some(tcs) = &msg.tool_calls {
         for tc in tcs {
-            let norm_id = tool_id_map.normalize_or_keep(&tc.id, normalize_tool_call_ids);
+            let norm_id =
+                tool_id_map.normalize_or_keep(&tc.id, normalize_tool_call_ids || tc.id.is_empty());
             tool_names_by_id.insert(norm_id.clone(), tc.function.name.clone());
             if !tc.id.is_empty() {
                 tool_names_by_id.insert(tc.id.clone(), tc.function.name.clone());
@@ -891,5 +892,42 @@ mod tests {
             ToolCallIdMap::is_valid_mistral_tool_call_id(tool_id),
             "expected valid 9-char alphanumeric ID, got `{tool_id}`"
         );
+    }
+
+    #[test]
+    fn empty_assistant_and_tool_call_ids_normalize_identically_even_when_normalization_disabled() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "mistral-large-4-0",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "",
+                            "type": "function",
+                            "function": { "name": "ping", "arguments": "{}" }
+                        }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "", "name": "ping", "content": "pong" }
+            ]
+        }))
+        .expect("deserialize");
+
+        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, false)
+            .expect("translate");
+        let assistant_id = translated.payload["messages"][1]["tool_calls"][0]["id"]
+            .as_str()
+            .expect("assistant tool_call id");
+        let tool_id = translated.payload["messages"][2]["tool_call_id"]
+            .as_str()
+            .expect("tool message tool_call_id");
+        assert!(
+            ToolCallIdMap::is_valid_mistral_tool_call_id(assistant_id),
+            "expected valid 9-char alphanumeric ID, got `{assistant_id}`"
+        );
+        assert_eq!(assistant_id, tool_id);
     }
 }

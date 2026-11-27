@@ -129,6 +129,16 @@ fn is_loopback_host(host: &str) -> bool {
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+fn is_ip_literal(host: &str) -> bool {
+    strip_ipv6_brackets(host).parse::<IpAddr>().is_ok()
+}
+
+fn is_unspecified_host(host: &str) -> bool {
+    strip_ipv6_brackets(host)
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified())
+}
+
 fn hosts_match_for_admin(candidate: &str, expected: &str, bound_is_loopback: bool) -> bool {
     let cand_bare = strip_ipv6_brackets(candidate);
     let exp_bare = strip_ipv6_brackets(expected);
@@ -138,7 +148,13 @@ fn hosts_match_for_admin(candidate: &str, expected: &str, bound_is_loopback: boo
     bound_is_loopback && is_loopback_host(cand_bare)
 }
 
-fn validate_admin_origin(origin_raw: &str, expected: &Url, bound_is_loopback: bool) -> bool {
+fn validate_admin_origin(
+    origin_raw: &str,
+    expected: &Url,
+    bound_is_loopback: bool,
+    bound_is_unspecified: bool,
+    validated_host: Option<&str>,
+) -> bool {
     let trimmed = origin_raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return false;
@@ -167,19 +183,30 @@ fn validate_admin_origin(origin_raw: &str, expected: &Url, bound_is_loopback: bo
     if parsed.port_or_known_default() != expected.port_or_known_default() {
         return false;
     }
+    if bound_is_unspecified {
+        if let Some(req_host) = validated_host {
+            return hosts_match_for_admin(origin_host, req_host, is_loopback_host(req_host));
+        }
+        return is_loopback_host(origin_host) || is_ip_literal(origin_host);
+    }
     hosts_match_for_admin(origin_host, expected_host, bound_is_loopback)
 }
 
-fn validate_admin_host(host_raw: &str, expected: &Url, bound_is_loopback: bool) -> bool {
+fn validate_admin_host(
+    host_raw: &str,
+    expected: &Url,
+    bound_is_loopback: bool,
+    bound_is_unspecified: bool,
+) -> Option<String> {
     let trimmed = host_raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
         || trimmed.contains(['/', '\\', '@', '?', '#'])
     {
-        return false;
+        return None;
     }
-    let Ok(parsed) = Url::parse(&format!("http://{trimmed}")) else {
-        return false;
+    let Ok(parsed) = Url::parse(&format!("{}://{trimmed}", expected.scheme())) else {
+        return None;
     };
     if !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -187,15 +214,19 @@ fn validate_admin_host(host_raw: &str, expected: &Url, bound_is_loopback: bool) 
         || parsed.query().is_some()
         || parsed.fragment().is_some()
     {
-        return false;
+        return None;
     }
-    let Some(candidate_host) = parsed.host_str().filter(|h| !h.is_empty()) else {
-        return false;
+    if parsed.port_or_known_default() != expected.port_or_known_default() {
+        return None;
+    }
+    let candidate_host = parsed.host_str().filter(|h| !h.is_empty())?;
+    let expected_host = expected.host_str().filter(|h| !h.is_empty())?;
+    let allowed = if bound_is_unspecified {
+        is_loopback_host(candidate_host) || is_ip_literal(candidate_host)
+    } else {
+        hosts_match_for_admin(candidate_host, expected_host, bound_is_loopback)
     };
-    let Some(expected_host) = expected.host_str().filter(|h| !h.is_empty()) else {
-        return false;
-    };
-    hosts_match_for_admin(candidate_host, expected_host, bound_is_loopback)
+    allowed.then(|| candidate_host.to_owned())
 }
 
 /// CSRF, cross-origin, and DNS-rebinding protection middleware applied to all `/api/admin/*` routes.
@@ -211,8 +242,30 @@ async fn admin_origin_host_guard(
         return forbidden_response("Admin API listen host is invalid");
     };
     let bound_is_loopback = is_loopback_host(expected_host);
+    let bound_is_unspecified = is_unspecified_host(expected_host);
 
-    // Reject duplicate Origin or Host headers to prevent header smuggling.
+    // Reject duplicate Host or Origin headers to prevent header smuggling.
+    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
+    if hosts.len() > 1 {
+        return forbidden_response("Duplicate Host headers are not permitted");
+    }
+    let validated_host = if let Some(host_val) = hosts.first() {
+        let Ok(host_str) = host_val.to_str() else {
+            return forbidden_response("Invalid Host header");
+        };
+        let Some(host_name) = validate_admin_host(
+            host_str,
+            &expected_url,
+            bound_is_loopback,
+            bound_is_unspecified,
+        ) else {
+            return forbidden_response("Mismatched Host header rejected (DNS rebinding guard)");
+        };
+        Some(host_name)
+    } else {
+        None
+    };
+
     let origins: Vec<_> = req.headers().get_all(header::ORIGIN).iter().collect();
     if origins.len() > 1 {
         return forbidden_response("Duplicate Origin headers are not permitted");
@@ -221,21 +274,14 @@ async fn admin_origin_host_guard(
         let Ok(origin_str) = origin_val.to_str() else {
             return forbidden_response("Invalid Origin header");
         };
-        if !validate_admin_origin(origin_str, &expected_url, bound_is_loopback) {
+        if !validate_admin_origin(
+            origin_str,
+            &expected_url,
+            bound_is_loopback,
+            bound_is_unspecified,
+            validated_host.as_deref(),
+        ) {
             return forbidden_response("Cross-origin request to Admin API rejected");
-        }
-    }
-
-    let hosts: Vec<_> = req.headers().get_all(header::HOST).iter().collect();
-    if hosts.len() > 1 {
-        return forbidden_response("Duplicate Host headers are not permitted");
-    }
-    if let Some(host_val) = hosts.first() {
-        let Ok(host_str) = host_val.to_str() else {
-            return forbidden_response("Invalid Host header");
-        };
-        if !validate_admin_host(host_str, &expected_url, bound_is_loopback) {
-            return forbidden_response("Mismatched Host header rejected (DNS rebinding guard)");
         }
     }
 

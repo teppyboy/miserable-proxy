@@ -406,6 +406,27 @@ async fn build_pool_proxy_app_with_pi_path(
     ui_dir: Option<std::path::PathBuf>,
     pi_models_path: Option<std::path::PathBuf>,
 ) -> (Router, Arc<AccountPool>) {
+    build_pool_proxy_app_with_options(
+        api_base,
+        console_base,
+        accounts_file,
+        proxy_api_key,
+        ui_dir,
+        pi_models_path,
+        "http://127.0.0.1:8787",
+    )
+    .await
+}
+
+async fn build_pool_proxy_app_with_options(
+    api_base: String,
+    console_base: String,
+    accounts_file: std::path::PathBuf,
+    proxy_api_key: Option<String>,
+    ui_dir: Option<std::path::PathBuf>,
+    pi_models_path: Option<std::path::PathBuf>,
+    listen_url: &str,
+) -> (Router, Arc<AccountPool>) {
     let mut cfg = ProxyConfig::load_default();
     cfg.api_base = api_base;
     cfg.console_base_url = console_base;
@@ -432,7 +453,7 @@ async fn build_pool_proxy_app_with_pi_path(
         catalog,
         upstream,
         Arc::clone(&accounts),
-        "http://127.0.0.1:8787",
+        listen_url,
     ));
     (build_router(state), accounts)
 }
@@ -1212,9 +1233,14 @@ async fn admin_api_enforces_origin_and_host_guards_and_scopes_cors_to_openai_rou
         assert!(res.headers().get("access-control-allow-origin").is_none());
     }
 
-    // 3. Spoofed Host header (DNS rebinding) is rejected with 403 on ALL /api/admin/* routes
+    // 3. Spoofed Host header (DNS rebinding) or wrong port is rejected with 403 on ALL /api/admin/* routes
     for uri in ["/api/admin/auth-status", "/api/admin/overview"] {
-        for bad_host in ["evil.example:8787", "attacker.com", "192.168.1.50:8787"] {
+        for bad_host in [
+            "evil.example:8787",
+            "attacker.com",
+            "192.168.1.50:8787",
+            "127.0.0.1:9999",
+        ] {
             let res = app
                 .clone()
                 .oneshot(
@@ -1270,6 +1296,76 @@ async fn admin_api_enforces_origin_and_host_guards_and_scopes_cors_to_openai_rou
             .and_then(|v| v.to_str().ok()),
         Some("*")
     );
+}
+
+#[tokio::test]
+async fn admin_api_wildcard_bind_allows_same_origin_and_blocks_cross_origin_and_dns_rebinding() {
+    let (api_base, console_base, _upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    for listen_url in ["http://0.0.0.0:8787", "http://[::]:8787"] {
+        let accounts_file = dir.path().join("accounts.json");
+        let (app, _pool) = build_pool_proxy_app_with_options(
+            api_base.clone(),
+            console_base.clone(),
+            accounts_file,
+            None,
+            None,
+            None,
+            listen_url,
+        )
+        .await;
+
+        // Valid loopback and LAN IP Host + matching same-origin Origin succeed
+        for (host, origin) in [
+            ("127.0.0.1:8787", Some("http://127.0.0.1:8787")),
+            ("localhost:8787", Some("http://127.0.0.1:8787")),
+            ("[::1]:8787", Some("http://[::1]:8787")),
+            ("192.168.1.50:8787", Some("http://192.168.1.50:8787")),
+            ("192.168.1.50:8787", None),
+        ] {
+            let mut builder = Request::get("/api/admin/overview").header("host", host);
+            if let Some(orig) = origin {
+                builder = builder.header("origin", orig);
+            }
+            let res = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "expected 200 on {listen_url} for Host={host} Origin={origin:?}"
+            );
+        }
+
+        // Cross-origin LAN IP mismatch, foreign Origin, foreign DNS Host, or wrong port must be rejected
+        for (host, origin) in [
+            ("192.168.1.50:8787", Some("http://192.168.1.99:8787")),
+            ("192.168.1.50:8787", Some("http://127.0.0.1:8787")),
+            ("127.0.0.1:8787", Some("https://evil.example")),
+            ("192.168.1.50:8787", Some("http://192.168.1.50:9999")),
+            ("evil.example:8787", None),
+            ("evil.example:8787", Some("http://evil.example:8787")),
+            ("127.0.0.1:9999", None),
+        ] {
+            let mut builder = Request::get("/api/admin/overview").header("host", host);
+            if let Some(orig) = origin {
+                builder = builder.header("origin", orig);
+            }
+            let res = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 on {listen_url} for Host={host} Origin={origin:?}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
