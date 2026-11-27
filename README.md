@@ -81,9 +81,10 @@ Exposed endpoints:
 
 ```bash
 cargo run --manifest-path crates/miserable-ui/Cargo.toml -- --server http://127.0.0.1:8787
+# Optional env vars / flags: MISERABLE_PROXY_SERVER, MISERABLE_PROXY_API_KEY, --api-key
 ```
 
-Or launch it through the proxy CLI:
+Or launch it through the proxy CLI (automatically forwards `MISERABLE_PROXY_API_KEY` via environment):
 
 ```bash
 cargo run -- ui --server http://127.0.0.1:8787
