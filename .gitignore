@@ -1,4 +1,6 @@
 /target
+**/target
+/web-dist
 .env
 .env.*
 !.env.example
