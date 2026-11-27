@@ -396,13 +396,7 @@ impl StreamTranslator {
             let raw_valid_id = sanitize_tool_call_id(tc.id.as_deref());
             let out_id = match raw_valid_id {
                 Some(raw_id) => {
-                    let is_dup = state.last_raw_id.as_deref().is_some_and(|prev| {
-                        prev == raw_id
-                            || prev.starts_with(raw_id)
-                            || prev.ends_with(raw_id)
-                            || raw_id.starts_with(prev)
-                            || raw_id.ends_with(prev)
-                    });
+                    let is_dup = state.last_raw_id.as_deref() == Some(raw_id);
                     if state.emitted_id.is_some() && is_dup {
                         None
                     } else {
@@ -885,5 +879,86 @@ mod tests {
         let fin = tr.finalize();
         assert_eq!(fin.len(), 1);
         assert_eq!(fin[0].choices[0].finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn stream_tool_call_id_dedup_requires_exact_match() {
+        let mut tr = StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
+        let c1 = tr
+            .translate_chunk(
+                &json!({
+                    "id": "s6",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "function": { "name": "read", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })
+                .to_string(),
+            )
+            .expect("c1");
+        assert_eq!(
+            c1[0].choices[0].delta.tool_calls.as_ref().expect("tcs")[0]
+                .id
+                .as_deref(),
+            Some("call_1")
+        );
+
+        // Exact repeat is deduplicated
+        let c2 = tr
+            .translate_chunk(
+                &json!({
+                    "id": "s6",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "function": { "arguments": " " }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })
+                .to_string(),
+            )
+            .expect("c2");
+        assert!(c2[0].choices[0].delta.tool_calls.as_ref().expect("tcs")[0]
+            .id
+            .is_none());
+
+        // Distinct prefix-overlapping ID (`call_10`) is NOT falsely treated as duplicate
+        let c3 = tr
+            .translate_chunk(
+                &json!({
+                    "id": "s6",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_10",
+                                "function": { "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                })
+                .to_string(),
+            )
+            .expect("c3");
+        assert_eq!(
+            c3[0].choices[0].delta.tool_calls.as_ref().expect("tcs")[0]
+                .id
+                .as_deref(),
+            Some("call_10")
+        );
     }
 }

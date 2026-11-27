@@ -253,70 +253,69 @@ fn format_dotenv_value(value: &str) -> String {
 }
 
 fn write_dotenv_secure(path: &Path, content: &str) -> Result<(), ProxyError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let existed = parent.exists();
-        std::fs::create_dir_all(parent).map_err(|err| {
-            ProxyError::Config(format!(
-                "Failed to create directory `{}`: {err}",
-                parent.display()
-            ))
-        })?;
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let existed = parent.exists();
+    std::fs::create_dir_all(parent).map_err(|err| {
+        ProxyError::Config(format!(
+            "Failed to create directory `{}`: {err}",
+            parent.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !existed || parent.file_name().is_some_and(|n| n == ".vibe") {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = existed;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".env");
+    let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if !existed || parent.file_name().is_some_and(|n| n == ".vibe") {
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-            }
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        #[cfg(not(unix))]
-        let _ = existed;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ProxyError::Config(format!(
+            "Failed to write temporary .env file `{}`: {err}",
+            tmp_path.display()
+        )));
     }
 
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|err| {
-                ProxyError::Config(format!(
-                    "Failed to open .env file `{}` for writing: {err}",
-                    path.display()
-                ))
-            })?;
-        file.write_all(content.as_bytes()).map_err(|err| {
-            ProxyError::Config(format!(
-                "Failed to write .env file `{}`: {err}",
-                path.display()
-            ))
-        })?;
-        file.sync_all().map_err(|err| {
-            ProxyError::Config(format!(
-                "Failed to flush .env file `{}`: {err}",
-                path.display()
-            ))
-        })?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|err| {
-            ProxyError::Config(format!(
-                "Failed to set permissions on `{}`: {err}",
-                path.display()
-            ))
-        })?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content).map_err(|err| {
-            ProxyError::Config(format!(
-                "Failed to write .env file `{}`: {err}",
-                path.display()
-            ))
-        })?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ProxyError::Config(format!(
+            "Failed to atomically replace .env file `{}`: {err}",
+            path.display()
+        )));
     }
 
     Ok(())
@@ -666,5 +665,25 @@ mod tests {
             & 0o777;
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
+    }
+
+    #[test]
+    fn atomic_dotenv_write_replaces_cleanly_without_leftover_tmp_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(".env");
+
+        upsert_dotenv_var(&path, "MISTRAL_API_KEY", "sk-first-value").expect("first upsert");
+        upsert_dotenv_var(&path, "MISTRAL_API_KEY", "sk-second-value").expect("second upsert");
+        assert_eq!(
+            read_dotenv_var(&path, "MISTRAL_API_KEY").as_deref(),
+            Some("sk-second-value")
+        );
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![".env".to_owned()]);
     }
 }

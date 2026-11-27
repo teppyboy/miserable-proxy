@@ -1,13 +1,15 @@
 //! Admin Management REST API (`/api/admin/*`) and static Rune Web UI (`/ui/*`) handlers.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,
     extract::{rejection::JsonRejection, Path as AxumPath, Query, State},
-    http::{header, HeaderValue, StatusCode},
+    http::{header, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
@@ -18,8 +20,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::accounts::{
-    format_whoami_plan, validate_proxy_url, AccountSummary, AccountTestResult, NewAccountInput,
-    RoutingStrategy, UpdateAccountInput,
+    format_whoami_plan, redact_proxy_url, validate_proxy_url, AccountSummary, AccountTestResult,
+    NewAccountInput, RoutingStrategy, UpdateAccountInput,
 };
 use crate::auth::{
     browser_sign_in::{generate_pkce_pair, BrowserSignInClient},
@@ -38,6 +40,8 @@ use crate::server::{
 
 const BROWSER_LOGIN_POLL_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_CONSECUTIVE_POLL_FAILURES: usize = 3;
+const BROWSER_LOGIN_SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_CONCURRENT_PENDING_BROWSER_LOGINS: usize = 16;
 
 /// Summary returned by `GET /api/admin/overview` and `PATCH /api/admin/settings`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +79,7 @@ pub struct AccountsListResponse {
     pub accounts: Vec<AccountSummary>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct CreateAccountRequest {
     pub label: String,
     pub api_key: String,
@@ -93,7 +97,22 @@ pub struct CreateAccountRequest {
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+impl fmt::Debug for CreateAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateAccountRequest")
+            .field("label", &self.label)
+            .field("api_key", &"[REDACTED]")
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field("api_base", &self.api_base)
+            .field("console_base_url", &self.console_base_url)
+            .field("priority", &self.priority)
+            .field("weight", &self.weight)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
 pub struct UpdateAccountRequest {
     #[serde(default)]
     pub label: Option<String>,
@@ -115,13 +134,29 @@ pub struct UpdateAccountRequest {
     pub clear_cooldown: Option<bool>,
 }
 
+impl fmt::Debug for UpdateAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateAccountRequest")
+            .field("label", &self.label)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field("api_base", &self.api_base)
+            .field("console_base_url", &self.console_base_url)
+            .field("priority", &self.priority)
+            .field("weight", &self.weight)
+            .field("enabled", &self.enabled)
+            .field("clear_cooldown", &self.clear_cooldown)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeleteAccountResponse {
     pub deleted: bool,
     pub id: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct StartBrowserLoginRequest {
     #[serde(default)]
     pub label: Option<String>,
@@ -129,6 +164,16 @@ pub struct StartBrowserLoginRequest {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub console_base_url: Option<String>,
+}
+
+impl fmt::Debug for StartBrowserLoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartBrowserLoginRequest")
+            .field("label", &self.label)
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field("console_base_url", &self.console_base_url)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +189,8 @@ pub struct BrowserLoginSession {
     pub status: String,
     pub account: Option<AccountSummary>,
     pub error: Option<String>,
+    #[serde(skip, default = "Instant::now")]
+    pub updated_at: Instant,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -188,8 +235,6 @@ pub struct PiConfigQuery {
     #[serde(default)]
     pub base_url: Option<String>,
     #[serde(default)]
-    pub api_key: Option<String>,
-    #[serde(default)]
     pub dynamic: Option<bool>,
 }
 
@@ -201,7 +246,7 @@ pub struct PiConfigPreviewResponse {
     pub pretty_json: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct WritePiConfigRequest {
     #[serde(default)]
     pub provider: Option<String>,
@@ -211,8 +256,17 @@ pub struct WritePiConfigRequest {
     pub api_key: Option<String>,
     #[serde(default)]
     pub dynamic: Option<bool>,
-    #[serde(default)]
-    pub path: Option<String>,
+}
+
+impl fmt::Debug for WritePiConfigRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePiConfigRequest")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("dynamic", &self.dynamic)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,12 +390,33 @@ pub async fn test_account(
     Ok(Json(result))
 }
 
+fn prune_browser_login_sessions(
+    sessions: &mut HashMap<String, BrowserLoginSession>,
+    now: Instant,
+) {
+    sessions.retain(|_, session| {
+        now.saturating_duration_since(session.updated_at) < BROWSER_LOGIN_SESSION_TTL
+    });
+}
+
 /// `POST /api/admin/accounts/browser-login/start`
 pub async fn start_browser_login(
     State(state): State<Arc<AppState>>,
     payload: Result<Json<StartBrowserLoginRequest>, JsonRejection>,
 ) -> Result<Json<StartBrowserLoginResponse>, ProxyError> {
     let Json(req) = payload.map_err(|rej| ProxyError::InvalidRequest(rej.body_text()))?;
+
+    {
+        let mut sessions = state.browser_logins.write().await;
+        prune_browser_login_sessions(&mut sessions, Instant::now());
+        let pending_count = sessions.values().filter(|s| s.status == "pending").count();
+        if pending_count >= MAX_CONCURRENT_PENDING_BROWSER_LOGINS {
+            return Err(ProxyError::TooManyRequests(
+                "Too many concurrent pending browser login sessions; please try again later"
+                    .to_owned(),
+            ));
+        }
+    }
 
     let proxy_url = match req.proxy_url {
         None => None,
@@ -358,7 +433,7 @@ pub async fn start_browser_login(
     let http = build_http_client_with_proxy(
         Duration::from_secs(30),
         state.config.enable_system_trust_store,
-        true,
+        false,
         proxy_url.as_deref(),
     )?;
 
@@ -378,12 +453,22 @@ pub async fn start_browser_login(
 
     {
         let mut sessions = state.browser_logins.write().await;
+        let now = Instant::now();
+        prune_browser_login_sessions(&mut sessions, now);
+        let pending_count = sessions.values().filter(|s| s.status == "pending").count();
+        if pending_count >= MAX_CONCURRENT_PENDING_BROWSER_LOGINS {
+            return Err(ProxyError::TooManyRequests(
+                "Too many concurrent pending browser login sessions; please try again later"
+                    .to_owned(),
+            ));
+        }
         sessions.insert(
             session_id.clone(),
             BrowserLoginSession {
                 status: "pending".to_owned(),
                 account: None,
                 error: None,
+                updated_at: now,
             },
         );
     }
@@ -402,6 +487,7 @@ pub async fn start_browser_login(
             status: "expired".to_owned(),
             account: None,
             error: Some("Browser sign-in timed out before completion.".to_owned()),
+            updated_at: Instant::now(),
         };
 
         while Utc::now() < process.expires_at {
@@ -428,6 +514,7 @@ pub async fn start_browser_login(
                                     error: Some(
                                         "Sign-in completed without an exchange token".to_owned(),
                                     ),
+                                    updated_at: Instant::now(),
                                 };
                                 break;
                             };
@@ -496,6 +583,7 @@ pub async fn start_browser_login(
                                                 status: "completed".to_owned(),
                                                 account: Some(summary),
                                                 error: None,
+                                                updated_at: Instant::now(),
                                             };
                                         }
                                         Err(err) => {
@@ -503,6 +591,7 @@ pub async fn start_browser_login(
                                                 status: "failed".to_owned(),
                                                 account: None,
                                                 error: Some(err.to_string()),
+                                                updated_at: Instant::now(),
                                             };
                                         }
                                     }
@@ -512,6 +601,7 @@ pub async fn start_browser_login(
                                         status: "failed".to_owned(),
                                         account: None,
                                         error: Some(err.to_string()),
+                                        updated_at: Instant::now(),
                                     };
                                 }
                             }
@@ -522,6 +612,7 @@ pub async fn start_browser_login(
                                 status: "expired".to_owned(),
                                 account: None,
                                 error: Some("Browser sign-in session expired.".to_owned()),
+                                updated_at: Instant::now(),
                             };
                             break;
                         }
@@ -530,6 +621,7 @@ pub async fn start_browser_login(
                                 status: "failed".to_owned(),
                                 account: None,
                                 error: Some(format!("Browser sign-in was {}.", poll_res.status)),
+                                updated_at: Instant::now(),
                             };
                             break;
                         }
@@ -543,6 +635,7 @@ pub async fn start_browser_login(
                             status: "failed".to_owned(),
                             account: None,
                             error: Some(err.to_string()),
+                            updated_at: Instant::now(),
                         };
                         break;
                     }
@@ -550,7 +643,9 @@ pub async fn start_browser_login(
             }
         }
 
+        final_state.updated_at = Instant::now();
         let mut sessions = state_bg.browser_logins.write().await;
+        prune_browser_login_sessions(&mut sessions, final_state.updated_at);
         sessions.insert(session_id_bg, final_state);
     });
 
@@ -566,7 +661,8 @@ pub async fn get_browser_login_status(
     State(state): State<Arc<AppState>>,
     AxumPath(session_id): AxumPath<String>,
 ) -> Result<Json<BrowserLoginSession>, ProxyError> {
-    let sessions = state.browser_logins.read().await;
+    let mut sessions = state.browser_logins.write().await;
+    prune_browser_login_sessions(&mut sessions, Instant::now());
     let session = sessions
         .get(&session_id)
         .cloned()
@@ -692,7 +788,7 @@ pub async fn get_pi_config(
         &state,
         query.provider,
         query.base_url,
-        query.api_key,
+        None,
         query.dynamic,
     );
     let models = state.catalog.list_models().await;
@@ -701,9 +797,15 @@ pub async fn get_pi_config(
         ProxyError::Internal(format!("Failed to format Pi config JSON: {err}"))
     })?;
 
+    let target_path = state
+        .config
+        .pi_models_path
+        .clone()
+        .unwrap_or_else(default_pi_models_path);
+
     Ok(Json(PiConfigPreviewResponse {
         provider: opts.provider_name,
-        default_path: default_pi_models_path().display().to_string(),
+        default_path: target_path.display().to_string(),
         json,
         pretty_json,
     }))
@@ -722,11 +824,10 @@ pub async fn write_pi_config(
         req.api_key,
         req.dynamic,
     );
-    let target = req
-        .path
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    let target = state
+        .config
+        .pi_models_path
+        .clone()
         .unwrap_or_else(default_pi_models_path);
 
     let models = state.catalog.list_models().await;
@@ -819,6 +920,14 @@ async fn serve_ui_relative(state: &AppState, raw_rel: &str, is_index: bool) -> R
                     header::CACHE_CONTROL,
                     HeaderValue::from_static("no-cache"),
                 )
+                .header(
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                )
+                .header(
+                    HeaderName::from_static("content-security-policy"),
+                    HeaderValue::from_static("frame-ancestors 'none'"),
+                )
                 .body(Body::from(bytes))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
@@ -887,8 +996,24 @@ fn content_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn html_escape(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
 fn fallback_ui_html(state: &AppState) -> Response {
     let stats = state.accounts.stats();
+    let escaped_listen = html_escape(&state.listen_url);
     let html = format!(
         r#"<!doctype html>
 <html lang="en">
@@ -919,12 +1044,21 @@ miserable-proxy ui</pre>
 </body>
 </html>"#,
         version = env!("CARGO_PKG_VERSION"),
-        listen = state.listen_url,
+        listen = escaped_listen,
         enabled = stats.accounts_enabled,
         total = stats.accounts_total,
         strategy = stats.routing_strategy,
     );
-    (StatusCode::OK, Html(html)).into_response()
+    let mut resp = (StatusCode::OK, Html(html)).into_response();
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
 }
 
 #[cfg(test)]
@@ -960,5 +1094,90 @@ mod tests {
                 "expected `{bad}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn admin_request_debug_impls_redact_secrets_and_html_escape_works() {
+        let create = CreateAccountRequest {
+            label: "Prod".to_owned(),
+            api_key: "sk-secret-create-key-9999".to_owned(),
+            proxy_url: Some("socks5h://bob:SuperProxyPass@127.0.0.1:1080".to_owned()),
+            api_base: None,
+            console_base_url: None,
+            priority: None,
+            weight: None,
+            enabled: None,
+        };
+        let dbg = format!("{create:?}");
+        assert!(!dbg.contains("sk-secret-create-key-9999"));
+        assert!(!dbg.contains("SuperProxyPass"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("socks5h://bob:***@127.0.0.1:1080"));
+
+        let update = UpdateAccountRequest {
+            api_key: Some("sk-secret-update-key-8888".to_owned()),
+            proxy_url: Some("http://user:UpdatePass@127.0.0.1:8080".to_owned()),
+            ..UpdateAccountRequest::default()
+        };
+        let udbg = format!("{update:?}");
+        assert!(!udbg.contains("sk-secret-update-key-8888"));
+        assert!(!udbg.contains("UpdatePass"));
+        assert!(udbg.contains("[REDACTED]"));
+
+        let bl = StartBrowserLoginRequest {
+            label: Some("Browser".to_owned()),
+            proxy_url: Some("http://u:BrowserPass@127.0.0.1:8080".to_owned()),
+            console_base_url: None,
+        };
+        let bdbg = format!("{bl:?}");
+        assert!(!bdbg.contains("BrowserPass"));
+        assert!(bdbg.contains("http://u:***@127.0.0.1:8080"));
+
+        let write_pi = WritePiConfigRequest {
+            provider: Some("mistral-vibe".to_owned()),
+            base_url: None,
+            api_key: Some("sk-secret-pi-token-7777".to_owned()),
+            dynamic: Some(false),
+        };
+        let pdbg = format!("{write_pi:?}");
+        assert!(!pdbg.contains("sk-secret-pi-token-7777"));
+        assert!(pdbg.contains("[REDACTED]"));
+
+        assert_eq!(
+            html_escape("http://127.0.0.1:8787/<script>&\"'"),
+            "http://127.0.0.1:8787/&lt;script&gt;&amp;&quot;&#x27;"
+        );
+    }
+
+    #[test]
+    fn browser_login_session_pruning_drops_expired_entries() {
+        let now = Instant::now();
+        let old = now
+            .checked_sub(BROWSER_LOGIN_SESSION_TTL + Duration::from_secs(1))
+            .unwrap_or(now);
+        let mut sessions = HashMap::new();
+        sessions.insert(
+            "old".to_owned(),
+            BrowserLoginSession {
+                status: "completed".to_owned(),
+                account: None,
+                error: None,
+                updated_at: old,
+            },
+        );
+        sessions.insert(
+            "fresh".to_owned(),
+            BrowserLoginSession {
+                status: "pending".to_owned(),
+                account: None,
+                error: None,
+                updated_at: now,
+            },
+        );
+        prune_browser_login_sessions(&mut sessions, now);
+        if old != now {
+            assert!(!sessions.contains_key("old"));
+        }
+        assert!(sessions.contains_key("fresh"));
     }
 }

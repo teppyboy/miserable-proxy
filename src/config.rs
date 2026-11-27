@@ -61,6 +61,8 @@ pub struct ProxyConfig {
     pub accounts_file: PathBuf,
     /// Optional directory containing static Web UI assets (`web-dist`).
     pub ui_dir: Option<PathBuf>,
+    /// Optional explicit path for Pi `models.json` writes via `/api/admin/pi-config/write`.
+    pub pi_models_path: Option<PathBuf>,
     /// Whether to force OIDC auth mode (`VIBE_CLI_OIDC_ENABLED=1`).
     pub oidc_enabled: bool,
     /// Overall HTTP request timeout.
@@ -103,6 +105,7 @@ impl fmt::Debug for ProxyConfig {
             .field("vibe_home", &self.vibe_home)
             .field("accounts_file", &self.accounts_file)
             .field("ui_dir", &self.ui_dir)
+            .field("pi_models_path", &self.pi_models_path)
             .field("oidc_enabled", &self.oidc_enabled)
             .field("timeout", &self.timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
@@ -197,6 +200,7 @@ impl ProxyConfig {
             vibe_home,
             accounts_file,
             ui_dir,
+            pi_models_path: None,
             oidc_enabled,
             timeout: Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
             stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),

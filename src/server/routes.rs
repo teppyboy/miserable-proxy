@@ -112,24 +112,47 @@ pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     })
 }
 
-/// Refresh the dynamic model catalog using the healthiest pool account + its per-account proxy,
-/// falling back to `state.auth` when no pool accounts are configured.
+/// Refresh the dynamic model catalog by iterating through candidate pool accounts + their
+/// per-account proxies (failing over to the next candidate on failure), falling back to
+/// `state.auth` when no pool accounts are configured.
 pub async fn refresh_catalog_now(state: &AppState) -> bool {
-    if let Some(first) = state.accounts.peek_healthiest_candidate() {
-        let api_base = first
-            .api_base
-            .as_deref()
-            .unwrap_or(&state.config.api_base);
-        let target_url = format!("{}/model-catalog", api_base.trim_end_matches('/'));
-        if let Ok(cred) = state
-            .accounts
-            .resolve_account_credential(&first, &target_url)
-            .await
-        {
-            if let Ok(client) = state
-                .accounts
-                .http_client_for(first.proxy_url.as_deref(), cred.follow_redirects)
-            {
+    match state.accounts.peek_candidates() {
+        Ok(candidates) if !candidates.is_empty() => {
+            for candidate in candidates {
+                let api_base = candidate
+                    .api_base
+                    .as_deref()
+                    .unwrap_or(&state.config.api_base);
+                let target_url = format!("{}/model-catalog", api_base.trim_end_matches('/'));
+                let cred = match state
+                    .accounts
+                    .resolve_account_credential(&candidate, &target_url)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::debug!(
+                            account_id = %candidate.id,
+                            error = %err,
+                            "model catalog refresh credential resolution failed; trying next candidate"
+                        );
+                        continue;
+                    }
+                };
+                let client = match state
+                    .accounts
+                    .http_client_for(candidate.proxy_url.as_deref(), cred.follow_redirects)
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        tracing::debug!(
+                            account_id = %candidate.id,
+                            error = %err,
+                            "model catalog refresh HTTP client creation failed; trying next candidate"
+                        );
+                        continue;
+                    }
+                };
                 let mut headers = Vec::with_capacity(cred.extra_headers.len() + 1);
                 headers.push((
                     "Authorization".to_owned(),
@@ -138,20 +161,27 @@ pub async fn refresh_catalog_now(state: &AppState) -> bool {
                 headers.extend(cred.extra_headers);
                 match state
                     .catalog
-                    .refresh_with_client(&client, api_base, &state.config.user_agent, &headers)
+                    .refresh_with_client_strict(&client, api_base, &state.config.user_agent, &headers)
                     .await
                 {
                     Ok(_) => return true,
                     Err(err) => {
                         tracing::debug!(
-                            account_id = %first.id,
+                            account_id = %candidate.id,
                             error = %err,
-                            "model catalog refresh via account pool failed"
+                            "model catalog refresh via account pool candidate failed; trying next"
                         );
-                        return false;
                     }
                 }
             }
+            return false;
+        }
+        Ok(_) | Err(ProxyError::AuthRequired(_)) => {
+            // No enabled accounts in pool; fall back to AuthManager below.
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "no eligible account pool candidates for model catalog refresh");
+            return false;
         }
     }
 

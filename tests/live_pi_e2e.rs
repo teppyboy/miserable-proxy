@@ -68,7 +68,7 @@ async fn spawn_live_proxy(
         true,
     )
     .expect("http client");
-    let catalog = Arc::new(ModelCatalog::new(config.clone(), http));
+    let catalog = Arc::new(ModelCatalog::new(config.clone(), http).expect("catalog"));
 
     let mut headers = vec![(
         "Authorization".to_owned(),

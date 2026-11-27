@@ -237,11 +237,8 @@ fn translate_message(
         ),
         "tool" => {
             let raw_id = msg.tool_call_id.as_deref().unwrap_or("");
-            let norm_id = if raw_id.is_empty() {
-                String::new()
-            } else {
-                tool_id_map.normalize_or_keep(raw_id, normalize_tool_call_ids)
-            };
+            let norm_id =
+                tool_id_map.normalize_or_keep(raw_id, normalize_tool_call_ids || raw_id.is_empty());
 
             let name = msg
                 .name
@@ -872,5 +869,27 @@ mod tests {
         assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], r#"{"k":1}"#);
         assert_eq!(msgs[2]["name"], "tool");
         assert!(msgs[2]["content"].is_array());
+    }
+
+    #[test]
+    fn empty_tool_call_id_on_tool_message_generates_valid_nine_char_id() {
+        let req: OpenAiChatRequest = serde_json::from_value(json!({
+            "model": "mistral-large-4-0",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "tool", "tool_call_id": "", "name": "ping", "content": "pong" }
+            ]
+        }))
+        .expect("deserialize");
+
+        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, true)
+            .expect("translate");
+        let tool_id = translated.payload["messages"][1]["tool_call_id"]
+            .as_str()
+            .expect("tool_call_id string");
+        assert!(
+            ToolCallIdMap::is_valid_mistral_tool_call_id(tool_id),
+            "expected valid 9-char alphanumeric ID, got `{tool_id}`"
+        );
     }
 }

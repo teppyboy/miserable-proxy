@@ -90,6 +90,16 @@ async fn mock_chat(
             Json(json!({"message": "invalid parameter", "type": "invalid_request_error"})),
         )
             .into_response(),
+        "403" => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"message": "model not available for workspace", "type": "permission_error"})),
+        )
+            .into_response(),
+        "404" => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"message": "resource not found", "type": "not_found_error"})),
+        )
+            .into_response(),
         _ if stream => {
             let sse = concat!(
                 "data: {\"id\":\"cmpl_s\",\"object\":\"chat.completion.chunk\",\"created\":1795810840,\"model\":\"mistral-large-4-0\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"streamed ok\"},\"finish_reason\":null}]}\n\n",
@@ -377,12 +387,32 @@ async fn build_pool_proxy_app(
     proxy_api_key: Option<String>,
     ui_dir: Option<std::path::PathBuf>,
 ) -> (Router, Arc<AccountPool>) {
+    build_pool_proxy_app_with_pi_path(
+        api_base,
+        console_base,
+        accounts_file,
+        proxy_api_key,
+        ui_dir,
+        None,
+    )
+    .await
+}
+
+async fn build_pool_proxy_app_with_pi_path(
+    api_base: String,
+    console_base: String,
+    accounts_file: std::path::PathBuf,
+    proxy_api_key: Option<String>,
+    ui_dir: Option<std::path::PathBuf>,
+    pi_models_path: Option<std::path::PathBuf>,
+) -> (Router, Arc<AccountPool>) {
     let mut cfg = ProxyConfig::load_default();
     cfg.api_base = api_base;
     cfg.console_base_url = console_base;
     cfg.accounts_file = accounts_file;
     cfg.proxy_api_key = proxy_api_key;
     cfg.ui_dir = ui_dir;
+    cfg.pi_models_path = pi_models_path;
     cfg.explicit_api_key = None;
     cfg.env_file = None;
     cfg.oidc_enabled = false;
@@ -392,7 +422,7 @@ async fn build_pool_proxy_app(
     let auth = Arc::new(AuthManager::new(cfg.clone()).unwrap());
     let accounts = Arc::new(AccountPool::from_store_only(cfg.clone(), Arc::clone(&auth)).unwrap());
     let http = reqwest::Client::new();
-    let catalog = Arc::new(ModelCatalog::new(cfg.clone(), http));
+    let catalog = Arc::new(ModelCatalog::new(cfg.clone(), http).unwrap());
     let upstream =
         Arc::new(MistralUpstreamClient::with_account_pool(cfg.clone(), Arc::clone(&accounts)).unwrap());
 
@@ -731,12 +761,14 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
     std::fs::write(ui_dir.join("assets").join("app.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(dir.path().join("secret.txt"), "top-secret-outside-ui").unwrap();
 
-    let (app, _pool) = build_pool_proxy_app(
+    let pi_target = dir.path().join("pi-models.json");
+    let (app, _pool) = build_pool_proxy_app_with_pi_path(
         api_base,
         console_base,
         accounts_file.clone(),
         Some("admin-bearer-token".to_owned()),
         Some(ui_dir),
+        Some(pi_target.clone()),
     )
     .await;
 
@@ -954,7 +986,7 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
         .unwrap()
         .contains("admin-bearer-token"));
 
-    let pi_target = dir.path().join("pi-models.json");
+    let forbidden_path = dir.path().join("should-never-be-written.json");
     let write_res = app
         .clone()
         .oneshot(
@@ -965,7 +997,7 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
                     json!({
                         "provider": "vibe-test",
                         "dynamic": true,
-                        "path": pi_target.to_string_lossy()
+                        "path": forbidden_path.to_string_lossy()
                     })
                     .to_string(),
                 ))
@@ -974,7 +1006,11 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
         .await
         .unwrap();
     assert_eq!(write_res.status(), StatusCode::OK);
-    assert!(pi_target.exists());
+    assert!(pi_target.exists(), "should write to configured pi_models_path");
+    assert!(
+        !forbidden_path.exists(),
+        "HTTP caller must never be able to write arbitrary paths"
+    );
 
     // 9. Browser PKCE login start + status endpoint
     let bl_start = app
@@ -1062,6 +1098,20 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
             .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=utf-8")
     );
+    assert_eq!(
+        ui_index
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        ui_index
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'none'")
+    );
     let index_html = String::from_utf8(
         axum::body::to_bytes(ui_index.into_body(), usize::MAX)
             .await
@@ -1098,4 +1148,277 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
         .await
         .unwrap();
     assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn admin_api_enforces_origin_and_host_guards_and_scopes_cors_to_openai_routes() {
+    let (api_base, console_base, _upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+    let accounts_file = dir.path().join("accounts.json");
+    let (app, _pool) = build_pool_proxy_app(api_base, console_base, accounts_file, None, None).await;
+
+    // 1. Foreign Origin is rejected with 403 on ALL /api/admin/* routes (including /auth-status)
+    for uri in ["/api/admin/auth-status", "/api/admin/overview"] {
+        for bad_origin in [
+            "https://evil.example",
+            "http://127.0.0.1:9999",
+            "https://127.0.0.1:8787",
+            "null",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("origin", bad_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {uri} with Origin={bad_origin}"
+            );
+            assert!(
+                res.headers().get("access-control-allow-origin").is_none(),
+                "admin routes must not emit permissive CORS headers"
+            );
+        }
+    }
+
+    // 2. Same-origin and loopback equivalents on the same port are allowed (and still no permissive ACAO)
+    for good_origin in [
+        "http://127.0.0.1:8787",
+        "http://localhost:8787",
+        "http://[::1]:8787",
+    ] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/admin/overview")
+                    .header("origin", good_origin)
+                    .header("host", "localhost:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "expected 200 for Origin={good_origin}"
+        );
+        assert!(res.headers().get("access-control-allow-origin").is_none());
+    }
+
+    // 3. Spoofed Host header (DNS rebinding) is rejected with 403 on ALL /api/admin/* routes
+    for uri in ["/api/admin/auth-status", "/api/admin/overview"] {
+        for bad_host in ["evil.example:8787", "attacker.com", "192.168.1.50:8787"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("host", bad_host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {uri} with Host={bad_host}"
+            );
+        }
+    }
+
+    // 4. OpenAI-compatible + health routes still allow permissive CORS
+    let health_cors = app
+        .clone()
+        .oneshot(
+            Request::get("/health")
+                .header("origin", "https://external-client.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_cors.status(), StatusCode::OK);
+    assert_eq!(
+        health_cors
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+
+    let models_cors = app
+        .oneshot(
+            Request::get("/v1/models")
+                .header("origin", "https://external-client.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models_cors.status(), StatusCode::OK);
+    assert_eq!(
+        models_cors
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+}
+
+#[tokio::test]
+async fn upstream_403_does_not_brick_account_and_404_does_not_penalize_or_failover() {
+    let (api_base, console_base, upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+    let accounts_file = dir.path().join("accounts.json");
+    let (app, pool) = build_pool_proxy_app(api_base, console_base, accounts_file, None, None).await;
+
+    let acc_a = pool
+        .add_account(NewAccountInput {
+            label: "Primary".to_owned(),
+            api_key: "sk-primary-403-404-test".to_owned(),
+            proxy_url: None,
+            api_base: None,
+            console_base_url: None,
+            priority: Some(10),
+            weight: Some(1),
+            enabled: Some(true),
+            plan: None,
+            workspace_name: None,
+            email: None,
+        })
+        .unwrap();
+    let acc_b = pool
+        .add_account(NewAccountInput {
+            label: "Backup".to_owned(),
+            api_key: "sk-backup-403-404-test".to_owned(),
+            proxy_url: None,
+            api_base: None,
+            console_base_url: None,
+            priority: Some(20),
+            weight: Some(1),
+            enabled: Some(true),
+            plan: None,
+            workspace_name: None,
+            email: None,
+        })
+        .unwrap();
+    pool.set_routing_strategy(RoutingStrategy::PriorityFailover)
+        .unwrap();
+
+    let req_body = json!({
+        "model": "mistral-large-4-0",
+        "stream": false,
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+
+    // 1. 404 Not Found from Account A must return 404 immediately WITHOUT penalizing A or failing over to B
+    upstream_state
+        .behaviors
+        .lock()
+        .await
+        .insert("sk-primary-403-404-test".to_owned(), "404".to_owned());
+
+    let res404 = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res404.status(), StatusCode::NOT_FOUND);
+    let sum_a = pool.get_summary(&acc_a.id).unwrap();
+    assert_eq!(sum_a.requests_err, 0);
+    assert_ne!(sum_a.health, "cooldown");
+    assert_ne!(sum_a.health, "auth_error");
+    assert_eq!(pool.get_summary(&acc_b.id).unwrap().requests_ok, 0);
+
+    // 2. 403 Forbidden from Account A fails over to Account B, but puts A in cooldown (NOT sticky auth_error!)
+    upstream_state
+        .behaviors
+        .lock()
+        .await
+        .insert("sk-primary-403-404-test".to_owned(), "403".to_owned());
+
+    let res403 = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(req_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res403.status(), StatusCode::OK);
+    let sum_a_after = pool.get_summary(&acc_a.id).unwrap();
+    assert_eq!(sum_a_after.health, "cooldown");
+    assert_ne!(sum_a_after.health, "auth_error");
+    assert_eq!(pool.get_summary(&acc_b.id).unwrap().requests_ok, 1);
+}
+
+#[tokio::test]
+async fn catalog_refresh_fails_over_to_second_account_when_first_fails() {
+    let (api_base, console_base, _upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+    let accounts_file = dir.path().join("accounts.json");
+    let (app, pool) = build_pool_proxy_app(api_base, console_base, accounts_file, None, None).await;
+
+    // Account 1 points to an unroutable local port; Account 2 uses the working mock server.
+    pool.add_account(NewAccountInput {
+        label: "Broken Catalog Account".to_owned(),
+        api_key: "sk-broken-cat-111111".to_owned(),
+        proxy_url: None,
+        api_base: Some("http://127.0.0.1:1/v1".to_owned()),
+        console_base_url: None,
+        priority: Some(1),
+        weight: Some(1),
+        enabled: Some(true),
+        plan: None,
+        workspace_name: None,
+        email: None,
+    })
+    .unwrap();
+    pool.add_account(NewAccountInput {
+        label: "Healthy Catalog Account".to_owned(),
+        api_key: "sk-healthy-cat-222222".to_owned(),
+        proxy_url: None,
+        api_base: None,
+        console_base_url: None,
+        priority: Some(2),
+        weight: Some(1),
+        enabled: Some(true),
+        plan: None,
+        workspace_name: None,
+        email: None,
+    })
+    .unwrap();
+    pool.set_routing_strategy(RoutingStrategy::PriorityFailover)
+        .unwrap();
+
+    let refresh_res = app
+        .oneshot(
+            Request::post("/api/admin/models/refresh")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(refresh_res.status(), StatusCode::OK);
+    let refreshed: Value = serde_json::from_slice(
+        &axum::body::to_bytes(refresh_res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(refreshed["refreshed"], true);
+    assert_eq!(refreshed["models"][0]["id"], "mistral-large-4-0");
 }

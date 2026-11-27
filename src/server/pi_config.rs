@@ -1,6 +1,7 @@
 //! Pi Coding Agent `models.json` generator and safe atomic merger
 //! (compatible with Pi v1.7.0 and `pi-openai-model-discovery`).
 
+use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +12,7 @@ use crate::catalog::{ModelInfo, ReasoningSupport};
 use crate::error::ProxyError;
 
 /// Options controlling how a Pi provider entry is generated.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PiProviderOptions {
     /// Provider key inside `models.json`'s `"providers"` map (e.g. `"mistral-vibe"`).
     pub provider_name: String,
@@ -21,6 +22,17 @@ pub struct PiProviderOptions {
     pub api_key: String,
     /// When true, emit minimal provider metadata for `pi-openai-model-discovery`.
     pub dynamic_discovery: bool,
+}
+
+impl fmt::Debug for PiProviderOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PiProviderOptions")
+            .field("provider_name", &self.provider_name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("dynamic_discovery", &self.dynamic_discovery)
+            .finish()
+    }
 }
 
 /// Build the JSON value for a single Pi provider entry under `"providers"`.
@@ -299,9 +311,21 @@ fn write_file_atomically(path: &Path, content: &[u8]) -> Result<(), ProxyError> 
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(content)?;
         file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         Ok(())
     })();
 
@@ -597,5 +621,18 @@ mod tests {
             parsed["providers"]["mistral-vibe"]["baseUrl"],
             "http://127.0.0.1:8787/v1"
         );
+    }
+
+    #[test]
+    fn pi_provider_options_debug_redacts_api_key() {
+        let opts = PiProviderOptions {
+            provider_name: "mistral-vibe".to_owned(),
+            base_url: "http://127.0.0.1:8787/v1".to_owned(),
+            api_key: "sk-super-secret-pi-key".to_owned(),
+            dynamic_discovery: false,
+        };
+        let dbg = format!("{opts:?}");
+        assert!(!dbg.contains("sk-super-secret-pi-key"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }
