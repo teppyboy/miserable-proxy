@@ -46,19 +46,38 @@ $BuildArgs = @(
     "--lib",
     "--target", "wasm32-unknown-unknown"
 )
-if (-not $Dev) {
-    $BuildArgs += "--release"
-    if (-not $env:CARGO_PROFILE_RELEASE_OPT_LEVEL) { $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = "s" }
-    if (-not $env:CARGO_PROFILE_RELEASE_LTO) { $env:CARGO_PROFILE_RELEASE_LTO = "thin" }
-    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
-    $env:CARGO_PROFILE_RELEASE_DEBUG = "0"
-    $env:CARGO_PROFILE_RELEASE_STRIP = "debuginfo"
+
+$CargoEnvKeys = @(
+    "CARGO_PROFILE_RELEASE_OPT_LEVEL",
+    "CARGO_PROFILE_RELEASE_LTO",
+    "CARGO_PROFILE_RELEASE_CODEGEN_UNITS",
+    "CARGO_PROFILE_RELEASE_DEBUG",
+    "CARGO_PROFILE_RELEASE_STRIP"
+)
+$SavedCargoEnv = @{}
+foreach ($Key in $CargoEnvKeys) {
+    $SavedCargoEnv[$Key] = [System.Environment]::GetEnvironmentVariable($Key, "Process")
 }
 
-Write-Host "[build-web-ui] Building miserable-ui ($Profile, wasm32-unknown-unknown)..." -ForegroundColor Cyan
-& $Cargo @BuildArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "cargo build failed with exit code $LASTEXITCODE"
+try {
+    if (-not $Dev) {
+        $BuildArgs += "--release"
+        if (-not $env:CARGO_PROFILE_RELEASE_OPT_LEVEL) { $env:CARGO_PROFILE_RELEASE_OPT_LEVEL = "s" }
+        if (-not $env:CARGO_PROFILE_RELEASE_LTO) { $env:CARGO_PROFILE_RELEASE_LTO = "thin" }
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1"
+        $env:CARGO_PROFILE_RELEASE_DEBUG = "0"
+        $env:CARGO_PROFILE_RELEASE_STRIP = "debuginfo"
+    }
+
+    Write-Host "[build-web-ui] Building miserable-ui ($Profile, wasm32-unknown-unknown)..." -ForegroundColor Cyan
+    & $Cargo @BuildArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build failed with exit code $LASTEXITCODE"
+    }
+} finally {
+    foreach ($Key in $CargoEnvKeys) {
+        [System.Environment]::SetEnvironmentVariable($Key, $SavedCargoEnv[$Key], "Process")
+    }
 }
 
 $MetaJson = & $Cargo metadata --manifest-path $UiManifest --format-version 1 --filter-platform wasm32-unknown-unknown

@@ -1,5 +1,7 @@
 //! Application state, user actions, API orchestration, and deterministic scene fixtures.
 
+use std::fmt;
+
 use rune::{AppHandle, ColorScheme, TextEdit, Tx};
 
 use crate::api::{
@@ -131,7 +133,7 @@ pub enum AccountDialogMode {
     Edit(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AccountForm {
     pub mode: AccountDialogMode,
     pub label: TextEdit,
@@ -147,6 +149,25 @@ pub struct AccountForm {
     pub enabled: bool,
     pub error: Option<String>,
     pub submitting: bool,
+}
+
+impl fmt::Debug for AccountForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountForm")
+            .field("mode", &self.mode)
+            .field("label", &self.label.text)
+            .field("api_key", &"[REDACTED]")
+            .field("proxy_url", &"[REDACTED]")
+            .field("initial_proxy_display", &self.initial_proxy_display)
+            .field("api_base", &self.api_base.text)
+            .field("console_base_url", &self.console_base_url.text)
+            .field("priority", &self.priority.text)
+            .field("weight", &self.weight.text)
+            .field("enabled", &self.enabled)
+            .field("error", &self.error)
+            .field("submitting", &self.submitting)
+            .finish()
+    }
 }
 
 impl AccountForm {
@@ -218,7 +239,8 @@ pub struct AppState {
     pub pi_default_path: String,
     pub pi_pretty_json: String,
     pub default_model_input: TextEdit,
-    pub account_dialog: Option<AccountForm>,
+    pub account_dialog_open: bool,
+    pub account_form: AccountForm,
     pub delete_confirm: Option<(String, String)>,
     pub testing_account_id: Option<String>,
     pub refreshing: bool,
@@ -234,13 +256,14 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let server = api::default_server_url();
+        let bearer = api::default_bearer_token();
         let openai_base = format!("{}/v1", server.trim_end_matches('/'));
         let mut state = Self {
             nav: NavSection::Accounts,
             appearance: ColorScheme::System,
             handle: None,
             server_url: TextEdit::new(&server),
-            proxy_api_key: TextEdit::new(""),
+            proxy_api_key: TextEdit::new(&bearer),
             connection: ConnectionState::Connecting,
             overview: AdminOverviewResponse {
                 service: "miserable-proxy".into(),
@@ -259,12 +282,13 @@ impl Default for AppState {
             model_search: TextEdit::new(""),
             pi_provider: TextEdit::new("mistral-vibe"),
             pi_base_url: TextEdit::new(&openai_base),
-            pi_api_key: TextEdit::new("miserable-local"),
+            pi_api_key: TextEdit::new("miserable-proxy"),
             pi_dynamic: false,
             pi_default_path: "~/.pi/agent/models.json".into(),
             pi_pretty_json: String::new(),
             default_model_input: TextEdit::new(""),
-            account_dialog: None,
+            account_dialog_open: false,
+            account_form: AccountForm::new_create(),
             delete_confirm: None,
             testing_account_id: None,
             refreshing: false,
@@ -327,19 +351,22 @@ impl AppState {
     }
 
     pub fn open_add_account(&mut self) {
-        self.account_dialog = Some(AccountForm::new_create());
+        self.account_form = AccountForm::new_create();
+        self.account_dialog_open = true;
         self.browser_login = BrowserLoginState::Idle;
     }
 
     pub fn open_edit_account(&mut self, id: &str) {
         if let Some(acc) = self.accounts.iter().find(|a| a.id == id) {
-            self.account_dialog = Some(AccountForm::new_edit(acc));
+            self.account_form = AccountForm::new_edit(acc);
+            self.account_dialog_open = true;
             self.browser_login = BrowserLoginState::Idle;
         }
     }
 
     pub fn close_account_dialog(&mut self) {
-        self.account_dialog = None;
+        self.account_dialog_open = false;
+        self.account_form = AccountForm::new_create();
         self.browser_login = BrowserLoginState::Idle;
     }
 
@@ -379,7 +406,7 @@ impl AppState {
             if t.is_empty() { "mistral-vibe" } else { t }
         };
         let base_url = {
-            let t = self.pi_base_url.text.trim();
+            let t = self.pi_base_url.text.trim().trim_end_matches('/');
             if t.is_empty() {
                 "http://127.0.0.1:8787/v1"
             } else {
@@ -388,7 +415,7 @@ impl AppState {
         };
         let api_key = {
             let t = self.pi_api_key.text.trim();
-            if t.is_empty() { "miserable-local" } else { t }
+            if t.is_empty() { "miserable-proxy" } else { t }
         };
 
         let val = if self.pi_dynamic {
@@ -397,8 +424,7 @@ impl AppState {
                     provider: {
                         "baseUrl": base_url,
                         "api": "openai-completions",
-                        "apiKey": api_key,
-                        "models": []
+                        "apiKey": api_key
                     }
                 }
             })
@@ -406,22 +432,7 @@ impl AppState {
             let models_json: Vec<serde_json::Value> = self
                 .models
                 .iter()
-                .map(|m| {
-                    let input = if m.supports_vision {
-                        serde_json::json!(["text", "image"])
-                    } else {
-                        serde_json::json!(["text"])
-                    };
-                    serde_json::json!({
-                        "id": m.id,
-                        "name": m.display_name,
-                        "reasoning": !m.reasoning_levels.is_empty(),
-                        "input": input,
-                        "contextWindow": m.context_window,
-                        "maxTokens": m.max_output_tokens.unwrap_or(16384),
-                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
-                    })
-                })
+                .map(build_local_pi_model_json)
                 .collect();
             serde_json::json!({
                 "providers": {
@@ -429,6 +440,16 @@ impl AppState {
                         "baseUrl": base_url,
                         "api": "openai-completions",
                         "apiKey": api_key,
+                        "compat": {
+                            "supportsStore": false,
+                            "supportsDeveloperRole": false,
+                            "supportsReasoningEffort": true,
+                            "supportsUsageInStreaming": true,
+                            "maxTokensField": "max_tokens",
+                            "requiresToolResultName": true,
+                            "supportsStrictMode": false,
+                            "sendSessionAffinityHeaders": true
+                        },
                         "models": models_json
                     }
                 }
@@ -473,10 +494,23 @@ impl AppState {
                         s.default_model_input =
                             TextEdit::new(ov.default_model.as_deref().unwrap_or(""));
                         s.overview = ov;
+                        if s.banner
+                            .as_ref()
+                            .is_some_and(|b| b.kind == BannerKind::Error)
+                        {
+                            s.clear_banner();
+                        }
                     }
                     Err(err) => {
                         s.connection = ConnectionState::Offline(err.clone());
-                        if !initial {
+                        if is_http_unauthorized(&err) {
+                            s.overview.auth_required = true;
+                            s.nav = NavSection::Settings;
+                            s.set_banner(
+                                BannerKind::Error,
+                                "Proxy authentication required — enter your Proxy Bearer Token in Settings and click Reconnect.",
+                            );
+                        } else if !initial {
                             s.set_banner(BannerKind::Error, format!("Refresh failed: {err}"));
                         }
                     }
@@ -558,10 +592,17 @@ impl AppState {
                         s.overview.models_count = resp.models.len();
                         s.models = resp.models;
                         s.rebuild_local_pi_preview();
-                        s.set_banner(
-                            BannerKind::Success,
-                            format!("Refreshed catalog: {} models loaded.", s.models.len()),
-                        );
+                        if resp.refreshed {
+                            s.set_banner(
+                                BannerKind::Success,
+                                format!("Refreshed catalog: {} models loaded.", s.models.len()),
+                            );
+                        } else {
+                            s.set_banner(
+                                BannerKind::Info,
+                                "Upstream catalog refresh failed; showing cached models.",
+                            );
+                        }
                     }
                     Err(err) => {
                         s.set_banner(BannerKind::Error, format!("Model refresh failed: {err}"));
@@ -581,11 +622,16 @@ impl AppState {
             let t = self.pi_provider.text.trim();
             if t.is_empty() { "mistral-vibe" } else { t }
         };
-        let path = format!(
+        let base_url = self.pi_base_url.text.trim();
+        let mut path = format!(
             "/api/admin/pi-config?provider={}&dynamic={}",
             api::encode_query_component(provider),
             if self.pi_dynamic { "true" } else { "false" }
         );
+        if !base_url.is_empty() {
+            path.push_str("&base_url=");
+            path.push_str(&api::encode_query_component(base_url));
+        }
         let cfg = self.client_config();
         api::dispatch_json::<AppState, PiConfigResponse>(
             handle,
@@ -598,8 +644,15 @@ impl AppState {
                     if !resp.default_path.is_empty() {
                         s.pi_default_path = resp.default_path;
                     }
-                    if !resp.pretty_json.is_empty() {
-                        s.pi_pretty_json = resp.pretty_json;
+                    let local_api_key = s.pi_api_key.text.trim().to_owned();
+                    let rendered = apply_pi_api_key_to_preview(
+                        resp.json,
+                        &resp.provider,
+                        &local_api_key,
+                        resp.pretty_json,
+                    );
+                    if !rendered.is_empty() {
+                        s.pi_pretty_json = rendered;
                     }
                 }
                 true
@@ -627,7 +680,6 @@ impl AppState {
             base_url,
             api_key,
             dynamic,
-            path: None,
         };
         let body = serde_json::to_string(&payload).ok();
         let cfg = self.client_config();
@@ -814,6 +866,60 @@ impl AppState {
         );
     }
 
+    pub fn clear_account_cooldown(&mut self, id: String) {
+        let Some(handle) = self.handle.clone() else {
+            let mut cleared_label = None;
+            if let Some(acc) = self.accounts.iter_mut().find(|a| a.id == id) {
+                acc.cooldown_remaining_secs = 0;
+                acc.last_error = None;
+                acc.health = "healthy".into();
+                cleared_label = Some(acc.label.clone());
+            }
+            if let Some(label) = cleared_label {
+                self.recompute_account_counts();
+                self.set_banner(
+                    BannerKind::Success,
+                    format!("Cleared cooldown for \"{label}\"."),
+                );
+            }
+            return;
+        };
+
+        let req = UpdateAccountRequest {
+            clear_cooldown: Some(true),
+            ..UpdateAccountRequest::default()
+        };
+        let body = serde_json::to_string(&req).ok();
+        let cfg = self.client_config();
+        let path = format!("/api/admin/accounts/{}", api::encode_query_component(&id));
+        api::dispatch_json::<AppState, AccountSummary>(
+            handle,
+            cfg,
+            HttpMethod::Patch,
+            path,
+            body,
+            move |s, _, res| {
+                match res {
+                    Ok(updated) => {
+                        let label = updated.label.clone();
+                        s.upsert_account(updated);
+                        s.set_banner(
+                            BannerKind::Success,
+                            format!("Cleared cooldown for \"{label}\"."),
+                        );
+                    }
+                    Err(err) => {
+                        s.set_banner(
+                            BannerKind::Error,
+                            format!("Reset account failed: {err}"),
+                        );
+                    }
+                }
+                true
+            },
+        );
+    }
+
     pub fn test_account(&mut self, id: String) {
         let Some(handle) = self.handle.clone() else {
             self.set_banner(BannerKind::Success, "Account tested: Pro (186 ms)");
@@ -944,27 +1050,59 @@ impl AppState {
         Ok((priority, weight))
     }
 
-    pub fn submit_account_form(&mut self) {
-        let Some(form) = self.account_dialog.as_mut() else {
-            return;
-        };
-        let (priority, weight) = match Self::validate_account_form(form) {
-            Ok(v) => v,
-            Err(msg) => {
-                form.error = Some(msg);
-                return;
-            }
-        };
-        form.error = None;
-
-        let mode = form.mode.clone();
+    pub fn build_update_account_request(
+        form: &AccountForm,
+        priority: u32,
+        weight: u32,
+    ) -> UpdateAccountRequest {
         let label = form.label.text.trim().to_owned();
         let api_key = form.api_key.text.trim().to_owned();
         let proxy_url = form.proxy_url.text.trim().to_owned();
-        let initial_proxy_display = form.initial_proxy_display.clone();
         let api_base = form.api_base.text.trim().to_owned();
         let console_base_url = form.console_base_url.text.trim().to_owned();
-        let enabled = form.enabled;
+        let proxy_unchanged = form
+            .initial_proxy_display
+            .as_deref()
+            .map(str::trim)
+            == Some(proxy_url.as_str())
+            && !proxy_url.is_empty();
+        UpdateAccountRequest {
+            label: Some(label),
+            api_key: (!api_key.is_empty()).then_some(api_key),
+            proxy_url: if proxy_unchanged {
+                None
+            } else {
+                Some(proxy_url)
+            },
+            api_base: Some(api_base),
+            console_base_url: (!console_base_url.is_empty()).then_some(console_base_url),
+            priority: Some(priority),
+            weight: Some(weight),
+            enabled: Some(form.enabled),
+            clear_cooldown: None,
+        }
+    }
+
+    pub fn submit_account_form(&mut self) {
+        if !self.account_dialog_open {
+            return;
+        }
+        let (priority, weight) = match Self::validate_account_form(&self.account_form) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.account_form.error = Some(msg);
+                return;
+            }
+        };
+        self.account_form.error = None;
+
+        let mode = self.account_form.mode.clone();
+        let label = self.account_form.label.text.trim().to_owned();
+        let api_key = self.account_form.api_key.text.trim().to_owned();
+        let proxy_url = self.account_form.proxy_url.text.trim().to_owned();
+        let api_base = self.account_form.api_base.text.trim().to_owned();
+        let console_base_url = self.account_form.console_base_url.text.trim().to_owned();
+        let enabled = self.account_form.enabled;
 
         let Some(handle) = self.handle.clone() else {
             // Local / headless fallback so tests and offline scenes exercise full submission.
@@ -991,7 +1129,7 @@ impl AppState {
                         ..AccountSummary::default()
                     });
                     self.recompute_account_counts();
-                    self.account_dialog = None;
+                    self.close_account_dialog();
                     self.set_banner(BannerKind::Success, format!("Added account \"{label}\"."));
                 }
                 AccountDialogMode::Edit(id) => {
@@ -1008,14 +1146,14 @@ impl AppState {
                         acc.enabled = enabled;
                     }
                     self.recompute_account_counts();
-                    self.account_dialog = None;
+                    self.close_account_dialog();
                     self.set_banner(BannerKind::Success, format!("Updated account \"{label}\"."));
                 }
             }
             return;
         };
 
-        form.submitting = true;
+        self.account_form.submitting = true;
         let cfg = self.client_config();
         match mode {
             AccountDialogMode::Create => {
@@ -1040,16 +1178,16 @@ impl AppState {
                         match res {
                             Ok(created) => {
                                 s.upsert_account(created);
-                                s.account_dialog = None;
+                                s.close_account_dialog();
                                 s.set_banner(
                                     BannerKind::Success,
                                     format!("Added account \"{label}\"."),
                                 );
                             }
                             Err(err) => {
-                                if let Some(f) = s.account_dialog.as_mut() {
-                                    f.submitting = false;
-                                    f.error = Some(err);
+                                if s.account_dialog_open {
+                                    s.account_form.submitting = false;
+                                    s.account_form.error = Some(err);
                                 }
                             }
                         }
@@ -1058,22 +1196,7 @@ impl AppState {
                 );
             }
             AccountDialogMode::Edit(id) => {
-                let proxy_unchanged = initial_proxy_display
-                    .as_deref()
-                    .map(str::trim)
-                    == Some(proxy_url.as_str())
-                    && !proxy_url.is_empty();
-                let req = UpdateAccountRequest {
-                    label: Some(label.clone()),
-                    api_key: (!api_key.is_empty()).then_some(api_key),
-                    proxy_url: if proxy_unchanged { None } else { Some(proxy_url) },
-                    api_base: Some(api_base),
-                    console_base_url: (!console_base_url.is_empty()).then_some(console_base_url),
-                    priority: Some(priority),
-                    weight: Some(weight),
-                    enabled: Some(enabled),
-                    clear_cooldown: None,
-                };
+                let req = Self::build_update_account_request(&self.account_form, priority, weight);
                 let body = serde_json::to_string(&req).ok();
                 let path = format!("/api/admin/accounts/{}", api::encode_query_component(&id));
                 api::dispatch_json::<AppState, AccountSummary>(
@@ -1086,16 +1209,16 @@ impl AppState {
                         match res {
                             Ok(updated) => {
                                 s.upsert_account(updated);
-                                s.account_dialog = None;
+                                s.close_account_dialog();
                                 s.set_banner(
                                     BannerKind::Success,
                                     format!("Updated account \"{label}\"."),
                                 );
                             }
                             Err(err) => {
-                                if let Some(f) = s.account_dialog.as_mut() {
-                                    f.submitting = false;
-                                    f.error = Some(err);
+                                if s.account_dialog_open {
+                                    s.account_form.submitting = false;
+                                    s.account_form.error = Some(err);
                                 }
                             }
                         }
@@ -1107,13 +1230,14 @@ impl AppState {
     }
 
     pub fn start_browser_login(&mut self, tx: &mut Tx) {
-        let (label, proxy_url, console_base_url) = match &self.account_dialog {
-            Some(form) => (
-                non_empty_opt(&form.label.text),
-                non_empty_opt(&form.proxy_url.text),
-                non_empty_opt(&form.console_base_url.text),
-            ),
-            None => (None, None, None),
+        let (label, proxy_url, console_base_url) = if self.account_dialog_open {
+            (
+                non_empty_opt(&self.account_form.label.text),
+                non_empty_opt(&self.account_form.proxy_url.text),
+                non_empty_opt(&self.account_form.console_base_url.text),
+            )
+        } else {
+            (None, None, None)
         };
 
         let Some(handle) = self.handle.clone() else {
@@ -1226,8 +1350,7 @@ impl AppState {
                                 );
                                 s.refresh_all(false);
                             }
-                            s.browser_login = BrowserLoginState::Idle;
-                            s.account_dialog = None;
+                            s.close_account_dialog();
                         }
                         "failed" | "error" | "expired" => {
                             let msg = status
@@ -1277,6 +1400,7 @@ impl AppState {
             .iter()
             .filter(|a| {
                 a.enabled
+                    && a.cooldown_remaining_secs == 0
                     && (a.health.eq_ignore_ascii_case("healthy")
                         || a.health.eq_ignore_ascii_case("untested"))
             })
@@ -1297,19 +1421,19 @@ impl AppState {
             openai_base_url: "http://127.0.0.1:8787/v1".into(),
             default_api_base: "https://api.mistral.ai".into(),
             routing_strategy: "round_robin".into(),
-            default_model: Some("mistral-large-latest".into()),
+            default_model: Some("mistral-large-4-0".into()),
             normalize_tool_call_ids: true,
             auth_required: false,
             accounts_total: 3,
             accounts_enabled: 3,
             accounts_healthy: 2,
-            models_count: 6,
+            models_count: 5,
             total_requests: 1_284,
             total_errors: 7,
             total_prompt_tokens: 4_820_400,
             total_completion_tokens: 912_350,
         };
-        self.default_model_input = TextEdit::new("mistral-large-latest");
+        self.default_model_input = TextEdit::new("mistral-large-4-0");
         self.accounts = vec![
             AccountSummary {
                 id: "acc-edu-01".into(),
@@ -1328,7 +1452,7 @@ impl AppState {
                 workspace_name: Some("university-lab".into()),
                 email: Some("alex@edu.example".into()),
                 health: "healthy".into(),
-                cooldown_remaining_secs: None,
+                cooldown_remaining_secs: 0,
                 last_error: None,
                 last_status_code: Some(200),
                 last_latency_ms: Some(194),
@@ -1355,7 +1479,7 @@ impl AppState {
                 workspace_name: Some("acme-eng".into()),
                 email: Some("ops@acme.dev".into()),
                 health: "healthy".into(),
-                cooldown_remaining_secs: None,
+                cooldown_remaining_secs: 0,
                 last_error: None,
                 last_status_code: Some(200),
                 last_latency_ms: Some(238),
@@ -1382,7 +1506,7 @@ impl AppState {
                 workspace_name: Some("backup-pool".into()),
                 email: None,
                 health: "cooldown".into(),
-                cooldown_remaining_secs: Some(42),
+                cooldown_remaining_secs: 42,
                 last_error: Some("HTTP 429 Too Many Requests — rate limit bucket exhausted".into()),
                 last_status_code: Some(429),
                 last_latency_ms: Some(612),
@@ -1395,85 +1519,201 @@ impl AppState {
         ];
         self.models = vec![
             ModelEntry {
-                id: "mistral-large-latest".into(),
-                display_name: "Mistral Large 3".into(),
-                publisher: "Mistral AI".into(),
+                id: "mistral-large-4-0".into(),
+                display_name: "Mistral Large 4".into(),
+                publisher: "mistral".into(),
                 recommended: true,
-                context_window: 262_144,
-                max_output_tokens: Some(32_768),
-                supports_vision: true,
-                reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
-                can_turn_off_reasoning: true,
-                aliases: vec!["mistral-large-2512".into()],
-            },
-            ModelEntry {
-                id: "devstral-2512".into(),
-                display_name: "Devstral 2".into(),
-                publisher: "Mistral AI".into(),
-                recommended: true,
-                context_window: 262_144,
+                context_window: 1_048_576,
                 max_output_tokens: Some(65_536),
-                supports_vision: false,
+                supports_vision: true,
                 reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
                 can_turn_off_reasoning: false,
-                aliases: vec!["devstral-latest".into()],
-            },
-            ModelEntry {
-                id: "magistral-medium-latest".into(),
-                display_name: "Magistral Medium 1.2".into(),
-                publisher: "Mistral AI".into(),
-                recommended: false,
-                context_window: 131_072,
-                max_output_tokens: Some(32_768),
-                supports_vision: true,
-                reasoning_levels: vec!["none".into(), "high".into()],
-                can_turn_off_reasoning: true,
-                aliases: vec![],
+                aliases: vec![
+                    "mistral-large-4".into(),
+                    "mistral-large-4-0-3".into(),
+                    "mistral-large-latest".into(),
+                ],
             },
             ModelEntry {
                 id: "mistral-medium-latest".into(),
-                display_name: "Mistral Medium 3.1".into(),
-                publisher: "Mistral AI".into(),
+                display_name: "Mistral Medium 3.5".into(),
+                publisher: "mistral".into(),
                 recommended: false,
-                context_window: 131_072,
-                max_output_tokens: Some(16_384),
+                context_window: 262_144,
+                max_output_tokens: Some(32_768),
                 supports_vision: true,
-                reasoning_levels: vec![],
+                reasoning_levels: vec!["high".into()],
+                can_turn_off_reasoning: true,
+                aliases: vec![
+                    "mistral-medium".into(),
+                    "mistral-vibe-cli-latest".into(),
+                    "magistral-medium-latest".into(),
+                ],
+            },
+            ModelEntry {
+                id: "zai-glm-5-3".into(),
+                display_name: "GLM 5.3 (Mistral Hosted)".into(),
+                publisher: "zai".into(),
+                recommended: false,
+                context_window: 1_048_576,
+                max_output_tokens: Some(65_536),
+                supports_vision: false,
+                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
                 can_turn_off_reasoning: false,
+                aliases: vec!["glm-5-3".into(), "zai-glm-5".into(), "zai-glm-latest".into()],
+            },
+            ModelEntry {
+                id: "deepseek-v4-1-flash-1017".into(),
+                display_name: "DeepSeek V4.1 Flash (Mistral Hosted)".into(),
+                publisher: "deepseek".into(),
+                recommended: false,
+                context_window: 1_048_576,
+                max_output_tokens: Some(65_536),
+                supports_vision: true,
+                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                can_turn_off_reasoning: true,
                 aliases: vec![],
             },
             ModelEntry {
                 id: "codestral-latest".into(),
-                display_name: "Codestral 25.08".into(),
-                publisher: "Mistral AI".into(),
+                display_name: "Codestral Latest".into(),
+                publisher: "mistral".into(),
                 recommended: false,
-                context_window: 262_144,
+                context_window: 256_000,
                 max_output_tokens: Some(32_768),
                 supports_vision: false,
                 reasoning_levels: vec![],
                 can_turn_off_reasoning: false,
-                aliases: vec![],
-            },
-            ModelEntry {
-                id: "mistral-small-latest".into(),
-                display_name: "Mistral Small 3.2".into(),
-                publisher: "Mistral AI".into(),
-                recommended: false,
-                context_window: 131_072,
-                max_output_tokens: Some(16_384),
-                supports_vision: true,
-                reasoning_levels: vec![],
-                can_turn_off_reasoning: false,
-                aliases: vec![],
+                aliases: vec!["codestral-2508".into()],
             },
         ];
         self.pi_provider = TextEdit::new("mistral-vibe");
         self.pi_base_url = TextEdit::new("http://127.0.0.1:8787/v1");
-        self.pi_api_key = TextEdit::new("miserable-local");
+        self.pi_api_key = TextEdit::new("miserable-proxy");
         self.pi_default_path = "~/.pi/agent/models.json".into();
         self.recompute_account_counts();
         self.rebuild_local_pi_preview();
     }
+}
+
+fn is_http_unauthorized(err: &str) -> bool {
+    let trimmed = err.trim();
+    trimmed == "HTTP 401" || trimmed.starts_with("HTTP 401:")
+}
+
+pub fn apply_pi_api_key_to_preview(
+    mut json: serde_json::Value,
+    provider: &str,
+    api_key: &str,
+    fallback_pretty: String,
+) -> String {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return fallback_pretty;
+    }
+    if json.is_null()
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&fallback_pretty)
+    {
+        json = parsed;
+    }
+    if let Some(providers) = json.get_mut("providers").and_then(|v| v.as_object_mut()) {
+        let entry = if !provider.is_empty() && providers.contains_key(provider) {
+            providers.get_mut(provider)
+        } else {
+            providers.values_mut().next()
+        };
+        if let Some(obj) = entry.and_then(|v| v.as_object_mut()) {
+            obj.insert(
+                "apiKey".to_owned(),
+                serde_json::Value::String(key.to_owned()),
+            );
+            if let Ok(pretty) = serde_json::to_string_pretty(&json) {
+                return pretty;
+            }
+        }
+    }
+    fallback_pretty
+}
+
+fn build_local_pi_model_json(model: &ModelEntry) -> serde_json::Value {
+    let input = if model.supports_vision {
+        serde_json::json!(["text", "image"])
+    } else {
+        serde_json::json!(["text"])
+    };
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), serde_json::json!(model.id));
+    obj.insert("name".to_owned(), serde_json::json!(model.display_name));
+    obj.insert(
+        "reasoning".to_owned(),
+        serde_json::json!(!model.reasoning_levels.is_empty()),
+    );
+
+    if !model.reasoning_levels.is_empty() {
+        obj.insert(
+            "thinkingLevelMap".to_owned(),
+            build_local_thinking_level_map(&model.reasoning_levels, model.can_turn_off_reasoning),
+        );
+    }
+
+    obj.insert("input".to_owned(), input);
+    if model.supports_vision {
+        obj.insert(
+            "inputLimits".to_owned(),
+            serde_json::json!({ "images": { "maxPerRequest": 8 } }),
+        );
+    }
+    obj.insert(
+        "contextWindow".to_owned(),
+        serde_json::json!(model.context_window),
+    );
+    obj.insert(
+        "maxTokens".to_owned(),
+        serde_json::json!(model.max_output_tokens.unwrap_or(16_384)),
+    );
+    obj.insert(
+        "cost".to_owned(),
+        serde_json::json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }),
+    );
+
+    serde_json::Value::Object(obj)
+}
+
+fn build_local_thinking_level_map(levels: &[String], can_turn_off: bool) -> serde_json::Value {
+    const PI_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+    let mut map = serde_json::Map::new();
+    let off_val = if can_turn_off {
+        serde_json::Value::String("none".to_owned())
+    } else {
+        serde_json::Value::Null
+    };
+    map.insert("off".to_owned(), off_val);
+
+    let mut matched_any = false;
+    for level in PI_LEVELS {
+        if levels.iter().any(|l| l.eq_ignore_ascii_case(level)) {
+            map.insert(
+                level.to_owned(),
+                serde_json::Value::String(level.to_owned()),
+            );
+            matched_any = true;
+        } else {
+            map.insert(level.to_owned(), serde_json::Value::Null);
+        }
+    }
+
+    if !matched_any
+        && let Some(fallback) = levels.last()
+    {
+        map.insert(
+            "high".to_owned(),
+            serde_json::Value::String(fallback.clone()),
+        );
+    }
+
+    serde_json::Value::Object(map)
 }
 
 fn non_empty_opt(raw: &str) -> Option<String> {
