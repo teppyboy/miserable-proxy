@@ -114,7 +114,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                 text("CONTROLS")
                     .font(t.micro)
                     .color(t.ink_faint)
-                    .w(198.0),
+                    .w(246.0),
             );
 
         container = container
@@ -197,7 +197,7 @@ fn build_empty_state(t: &ConsoleTheme) -> El {
 
 fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> El {
     let health_lower = acc.health.to_ascii_lowercase();
-    let active_cooldown = acc.cooldown_remaining_secs.filter(|&secs| secs > 0);
+    let active_cooldown = (acc.cooldown_remaining_secs > 0).then_some(acc.cooldown_remaining_secs);
     let (dot_color, is_degraded) = if !acc.enabled {
         (t.ink_faint, false)
     } else if health_lower == "healthy" {
@@ -314,19 +314,22 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
         )
         .child(proxy_chip);
 
-    if let Some(base) = &acc.api_base
-        && !base.trim().is_empty()
-        && base.trim().trim_end_matches('/') != "https://api.mistral.ai"
-    {
-        let short_base = base
-            .trim_start_matches("https://")
-            .trim_start_matches("http://");
-        meta_line = meta_line.child(
-            text(short_base)
-                .font(t.mono_small)
-                .color(t.ink_faint)
-                .truncate(),
-        );
+    if let Some(base) = &acc.api_base {
+        let normalized = base.trim().trim_end_matches('/');
+        if !normalized.is_empty()
+            && !normalized.eq_ignore_ascii_case("https://api.mistral.ai")
+            && !normalized.eq_ignore_ascii_case("https://api.mistral.ai/v1")
+        {
+            let short_base = normalized
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            meta_line = meta_line.child(
+                text(short_base)
+                    .font(t.mono_small)
+                    .color(t.ink_faint)
+                    .truncate(),
+            );
+        }
     }
 
     let mut identity_col = col()
@@ -350,6 +353,7 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
         };
         identity_col = identity_col.child(
             row()
+                .key(format!("degraded-{}", acc.id))
                 .ml(16.0)
                 .px(8.0)
                 .py(4.0)
@@ -402,13 +406,18 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
 
     // Row actions
     let id_toggle = acc.id.clone();
+    let id_reset = acc.id.clone();
     let id_test = acc.id.clone();
     let id_edit = acc.id.clone();
     let id_del = acc.id.clone();
     let label_del = acc.label.clone();
 
-    let controls = row()
-        .w(198.0)
+    let needs_reset = acc.cooldown_remaining_secs > 0
+        || acc.health.eq_ignore_ascii_case("auth_error")
+        || acc.health.eq_ignore_ascii_case("cooldown");
+
+    let mut controls = row()
+        .w(246.0)
         .center_y()
         .justify_end()
         .gap(6.0)
@@ -420,7 +429,20 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
                 .on_toggle(move |s: &mut AppState| s.toggle_account_enabled(id_toggle.clone()))
                 .build(&t.kit)
                 .key(format!("toggle-{}", acc.id)),
-        )
+        );
+
+    if needs_reset {
+        controls = controls.child(
+            Button::new("Reset")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| s.clear_account_cooldown(id_reset.clone()))
+                .build(&t.kit)
+                .key(format!("reset-{}", acc.id)),
+        );
+    }
+
+    let controls = controls
         .child(
             Button::new(if testing { "…" } else { "Test" })
                 .variant(ButtonVariant::Outline)
@@ -466,7 +488,8 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
 }
 
 pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>) {
-    if let Some(form) = &state.account_dialog {
+    if state.account_dialog_open {
+        let form = &state.account_form;
         let is_edit = matches!(form.mode, AccountDialogMode::Edit(_));
         let title = if is_edit {
             "Edit Account"
@@ -497,13 +520,9 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                     .label("Account Label")
                     .placeholder("e.g. Campus EDU Primary or Work Studio EU")
                     .width(None)
-                    .on_edit(|s: &mut AppState| {
-                        &mut s.account_dialog.as_mut().expect("dialog open").label
-                    })
+                    .on_edit(|s: &mut AppState| &mut s.account_form.label)
                     .on_change(|s: &mut AppState, _| {
-                        if let Some(f) = s.account_dialog.as_mut() {
-                            f.error = None;
-                        }
+                        s.account_form.error = None;
                     })
                     .build(&t.kit)
                     .key("form-label"),
@@ -527,13 +546,9 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                     .placeholder(api_key_placeholder)
                     .width(None)
                     .secure()
-                    .on_edit(|s: &mut AppState| {
-                        &mut s.account_dialog.as_mut().expect("dialog open").api_key
-                    })
+                    .on_edit(|s: &mut AppState| &mut s.account_form.api_key)
                     .on_change(|s: &mut AppState, _| {
-                        if let Some(f) = s.account_dialog.as_mut() {
-                            f.error = None;
-                        }
+                        s.account_form.error = None;
                     })
                     .build(&t.kit)
                     .key("form-api-key"),
@@ -547,13 +562,9 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                     .label("Per-Account Proxy URL")
                     .placeholder("http://127.0.0.1:8080 or socks5h://user:pass@host:1080")
                     .width(None)
-                    .on_edit(|s: &mut AppState| {
-                        &mut s.account_dialog.as_mut().expect("dialog open").proxy_url
-                    })
+                    .on_edit(|s: &mut AppState| &mut s.account_form.proxy_url)
                     .on_change(|s: &mut AppState, _| {
-                        if let Some(f) = s.account_dialog.as_mut() {
-                            f.error = None;
-                        }
+                        s.account_form.error = None;
                     })
                     .build(&t.kit)
                     .key("form-proxy-url"),
@@ -574,9 +585,7 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                                 .label("Custom API Base")
                                 .placeholder("https://api.mistral.ai")
                                 .width(None)
-                                .on_edit(|s: &mut AppState| {
-                                    &mut s.account_dialog.as_mut().expect("dialog open").api_base
-                                })
+                                .on_edit(|s: &mut AppState| &mut s.account_form.api_base)
                                 .build(&t.kit)
                                 .key("form-api-base"),
                         )
@@ -592,9 +601,7 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                                 .label("Priority")
                                 .placeholder("100")
                                 .width(None)
-                                .on_edit(|s: &mut AppState| {
-                                    &mut s.account_dialog.as_mut().expect("dialog open").priority
-                                })
+                                .on_edit(|s: &mut AppState| &mut s.account_form.priority)
                                 .build(&t.kit)
                                 .key("form-priority"),
                         )
@@ -610,9 +617,7 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                                 .label("Weight")
                                 .placeholder("1")
                                 .width(None)
-                                .on_edit(|s: &mut AppState| {
-                                    &mut s.account_dialog.as_mut().expect("dialog open").weight
-                                })
+                                .on_edit(|s: &mut AppState| &mut s.account_form.weight)
                                 .build(&t.kit)
                                 .key("form-weight"),
                         )
@@ -662,9 +667,7 @@ pub fn build_dialogs(state: &AppState, t: &ConsoleTheme, overlays: &mut Vec<El>)
                             .hide_label()
                             .flat()
                             .on_toggle(|s: &mut AppState| {
-                                if let Some(f) = s.account_dialog.as_mut() {
-                                    f.enabled = !f.enabled;
-                                }
+                                s.account_form.enabled = !s.account_form.enabled;
                             })
                             .build(&t.kit)
                             .key("form-enabled"),

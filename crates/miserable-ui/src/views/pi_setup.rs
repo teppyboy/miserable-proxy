@@ -70,7 +70,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                 .control(
                     TextInput::new(&state.pi_api_key)
                         .label("API Key Placeholder")
-                        .placeholder("miserable-local")
+                        .placeholder("miserable-proxy")
                         .width(None)
                         .on_edit(|s: &mut AppState| &mut s.pi_api_key)
                         .on_change(|s: &mut AppState, _| s.rebuild_local_pi_preview())
@@ -102,7 +102,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                 )
                 .child(
                     text(if state.pi_dynamic {
-                        "Leaves models empty for pi-openai-model-discovery to query /v1/models at startup."
+                        "Omits the static models list so pi-openai-model-discovery queries /v1/models at startup."
                     } else {
                         "Embeds the full Mistral Vibe model catalog with context windows and reasoning metadata."
                     })

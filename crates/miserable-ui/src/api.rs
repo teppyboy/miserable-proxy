@@ -1,7 +1,9 @@
 //! Typed Admin REST API models and cross-target (native `ureq` + wasm32 `fetch`) client.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_NATIVE_SERVER_URL: &str = "http://127.0.0.1:8787";
 
@@ -49,7 +51,7 @@ pub struct AccountSummary {
     pub workspace_name: Option<String>,
     pub email: Option<String>,
     pub health: String,
-    pub cooldown_remaining_secs: Option<u64>,
+    pub cooldown_remaining_secs: u64,
     pub last_error: Option<String>,
     pub last_status_code: Option<u16>,
     pub last_latency_ms: Option<u64>,
@@ -67,7 +69,7 @@ pub struct AccountsListResponse {
     pub accounts: Vec<AccountSummary>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct CreateAccountRequest {
     pub label: String,
     pub api_key: String,
@@ -85,7 +87,22 @@ pub struct CreateAccountRequest {
     pub enabled: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+impl fmt::Debug for CreateAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateAccountRequest")
+            .field("label", &self.label)
+            .field("api_key", &"[REDACTED]")
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("api_base", &self.api_base)
+            .field("console_base_url", &self.console_base_url)
+            .field("priority", &self.priority)
+            .field("weight", &self.weight)
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
 pub struct UpdateAccountRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -107,6 +124,22 @@ pub struct UpdateAccountRequest {
     pub clear_cooldown: Option<bool>,
 }
 
+impl fmt::Debug for UpdateAccountRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateAccountRequest")
+            .field("label", &self.label)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("api_base", &self.api_base)
+            .field("console_base_url", &self.console_base_url)
+            .field("priority", &self.priority)
+            .field("weight", &self.weight)
+            .field("enabled", &self.enabled)
+            .field("clear_cooldown", &self.clear_cooldown)
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeleteAccountResponse {
@@ -126,7 +159,7 @@ pub struct TestAccountResponse {
     pub account: Option<AccountSummary>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct BrowserLoginStartRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -134,6 +167,16 @@ pub struct BrowserLoginStartRequest {
     pub proxy_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub console_base_url: Option<String>,
+}
+
+impl fmt::Debug for BrowserLoginStartRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserLoginStartRequest")
+            .field("label", &self.label)
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("console_base_url", &self.console_base_url)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,7 +242,7 @@ pub struct PiConfigResponse {
     pub pretty_json: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct WritePiConfigRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
@@ -209,8 +252,17 @@ pub struct WritePiConfigRequest {
     pub api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+}
+
+impl fmt::Debug for WritePiConfigRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePiConfigRequest")
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("dynamic", &self.dynamic)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,10 +291,19 @@ impl HttpMethod {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
     pub base_url: String,
     pub bearer_token: String,
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("base_url", &self.base_url)
+            .field("bearer_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ClientConfig {
@@ -267,25 +328,71 @@ pub fn default_server_url() -> String {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        parse_server_arg(rune::extra_args()).unwrap_or_else(|| DEFAULT_NATIVE_SERVER_URL.to_owned())
+        let env_server = std::env::var("MISERABLE_PROXY_SERVER").ok();
+        resolve_server_url(rune::extra_args(), env_server.as_deref())
+    }
+}
+
+pub fn default_bearer_token() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        String::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let env_key = std::env::var("MISERABLE_PROXY_API_KEY").ok();
+        resolve_bearer_token(rune::extra_args(), env_key.as_deref())
     }
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn resolve_server_url(args: &[String], env_server: Option<&str>) -> String {
+    if let Some(cli_val) = parse_server_arg(args) {
+        return cli_val;
+    }
+    if let Some(env_val) = env_server.map(str::trim).filter(|s| !s.is_empty()) {
+        return env_val.trim_end_matches('/').to_owned();
+    }
+    DEFAULT_NATIVE_SERVER_URL.to_owned()
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn resolve_bearer_token(args: &[String], env_api_key: Option<&str>) -> String {
+    if let Some(cli_val) = parse_api_key_arg(args) {
+        return cli_val;
+    }
+    if let Some(env_val) = env_api_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return env_val.to_owned();
+    }
+    String::new()
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn parse_server_arg(args: &[String]) -> Option<String> {
+    parse_flag_value(args, "--server").map(|v| v.trim_end_matches('/').to_owned())
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn parse_api_key_arg(args: &[String]) -> Option<String> {
+    parse_flag_value(args, "--api-key")
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
     let mut i = 0;
     while i < args.len() {
-        if let Some(val) = args[i].strip_prefix("--server=") {
+        if let Some(val) = args[i].strip_prefix(&prefix) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.trim_end_matches('/').to_owned());
+                return Some(trimmed.to_owned());
             }
-        } else if args[i] == "--server"
+        } else if args[i] == flag
             && let Some(next) = args.get(i + 1)
         {
             let trimmed = next.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed.trim_end_matches('/').to_owned());
+                return Some(trimmed.to_owned());
             }
             i += 1;
         }

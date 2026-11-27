@@ -65,7 +65,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                                     .build(&t.kit)
                                     .key("settings-server-url"),
                             )
-                            .suffix("Defaults to window.location.origin on WebAssembly, or --server / 127.0.0.1:8787 on native.")
+                            .suffix("Defaults to window.location.origin on WebAssembly, or --server / MISERABLE_PROXY_SERVER / 127.0.0.1:8787 on native.")
                             .build(&t.kit),
                     ),
                 )
@@ -84,7 +84,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                                     .build(&t.kit)
                                     .key("settings-bearer-token"),
                             )
-                            .suffix("Sent as Authorization: Bearer <token> on admin API calls.")
+                            .suffix("Sent as Authorization: Bearer <token> on admin API calls (also reads --api-key / MISERABLE_PROXY_API_KEY on native).")
                             .build(&t.kit),
                     ),
                 ),
@@ -199,7 +199,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
                         .child(
                             TextInput::new(&state.default_model_input)
                                 .label("Default Model Override")
-                                .placeholder("e.g. mistral-large-latest")
+                                .placeholder("e.g. mistral-large-4-0")
                                 .width(Some(240.0))
                                 .on_edit(|s: &mut AppState| &mut s.default_model_input)
                                 .on_submit(|s: &mut AppState, _| s.save_default_model())
