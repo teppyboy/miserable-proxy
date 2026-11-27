@@ -70,8 +70,10 @@ Exposed endpoints:
 - `GET /v1/models` (includes rich metadata for `pi-openai-model-discovery`)
 - `GET /v1/models/{id}`
 - `POST /v1/chat/completions` (streaming & non-streaming)
-- `GET/POST/PATCH/DELETE /api/admin/*` (Admin Management REST API for the Rune UI)
-- `GET /ui` (Rune WebAssembly management console, served from `--ui-dir` or `./web-dist`)
+- `GET/POST/PATCH/DELETE /api/admin/*` (same-origin/Host-guarded Admin Management REST API for the Rune UI; protected by `--proxy-api-key` / `MISERABLE_PROXY_API_KEY` when set)
+- `GET /ui/` (Rune WebAssembly management console, served from `--ui-dir` or `./web-dist`; `/ui` redirects to `/ui/`)
+
+> **Security note**: Binding to a non-loopback `--host` (e.g. `0.0.0.0`) requires `--proxy-api-key` / `MISERABLE_PROXY_API_KEY` unless `--allow-insecure-remote` is explicitly passed.
 
 ### 4. Launch the Rune Management UI (Native or Web)
 
@@ -87,13 +89,13 @@ Or launch it through the proxy CLI:
 cargo run -- ui --server http://127.0.0.1:8787
 ```
 
-**WebAssembly Web UI (served at `http://127.0.0.1:8787/ui`):**
+**WebAssembly Web UI (served at `http://127.0.0.1:8787/ui/`):**
 
 ```powershell
 # Requires `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` 0.2.129
 .\scripts\build-web-ui.ps1 -OutDir web-dist
 cargo run -- serve --host 127.0.0.1 --port 8787 --ui-dir web-dist
-# Open http://127.0.0.1:8787/ui
+# Open http://127.0.0.1:8787/ui/
 ```
 
 ### 5. Connect Pi Coding Agent
