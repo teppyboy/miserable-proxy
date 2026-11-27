@@ -268,3 +268,47 @@ fn scalar_to_string(val: &serde_json::Value) -> String {
         other => other.to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_openai_shaped_error_body() {
+        let raw = r#"{"error":{"message":"Invalid model","type":"invalid_request_error","code":"model_not_found"}}"#;
+        let (msg, etype, code) = parse_upstream_error_body(raw);
+        assert_eq!(msg, "Invalid model");
+        assert_eq!(etype.as_deref(), Some("invalid_request_error"));
+        assert_eq!(code.as_deref(), Some("model_not_found"));
+    }
+
+    #[test]
+    fn parse_mistral_shaped_error_body() {
+        let raw = r#"{"object":"error","message":"reasoning_effort none is not supported","type":"invalid_request_invalid_args","code":"3051"}"#;
+        let (msg, etype, code) = parse_upstream_error_body(raw);
+        assert_eq!(msg, "reasoning_effort none is not supported");
+        assert_eq!(etype.as_deref(), Some("invalid_request_invalid_args"));
+        assert_eq!(code.as_deref(), Some("3051"));
+    }
+
+    #[test]
+    fn parse_fastapi_detail_error_body() {
+        let raw = r#"{"detail":[{"type":"extra_forbidden","loc":["body","store"],"msg":"Extra inputs are not permitted"}]}"#;
+        let (msg, etype, code) = parse_upstream_error_body(raw);
+        assert!(msg.contains("extra_forbidden"));
+        assert_eq!(etype.as_deref(), Some("invalid_request_error"));
+        assert!(code.is_none());
+    }
+
+    #[test]
+    fn parse_plain_text_and_empty_error_body() {
+        let (msg, etype, code) = parse_upstream_error_body("502 Bad Gateway");
+        assert_eq!(msg, "502 Bad Gateway");
+        assert!(etype.is_none());
+        assert!(code.is_none());
+
+        let (empty_msg, _, _) = parse_upstream_error_body("   ");
+        assert!(empty_msg.contains("empty error response"));
+    }
+}
+

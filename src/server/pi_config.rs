@@ -48,7 +48,8 @@ pub fn build_pi_provider_json(opts: &PiProviderOptions, models: &[ModelInfo]) ->
             "supportsUsageInStreaming": true,
             "maxTokensField": "max_tokens",
             "requiresToolResultName": true,
-            "supportsStrictMode": false
+            "supportsStrictMode": false,
+            "sendSessionAffinityHeaders": true
         },
         "models": model_entries,
     })
@@ -159,6 +160,12 @@ fn build_pi_model_json(model: &ModelInfo) -> Value {
     }
 
     obj.insert("input".to_owned(), input);
+    if model.supports_vision {
+        obj.insert(
+            "inputLimits".to_owned(),
+            json!({ "images": { "maxPerRequest": 8 } }),
+        );
+    }
     obj.insert("contextWindow".to_owned(), json!(model.context_window));
     obj.insert("maxTokens".to_owned(), json!(model.max_output_tokens));
     obj.insert(
@@ -433,7 +440,8 @@ mod tests {
                 "supportsUsageInStreaming": true,
                 "maxTokensField": "max_tokens",
                 "requiresToolResultName": true,
-                "supportsStrictMode": false
+                "supportsStrictMode": false,
+                "sendSessionAffinityHeaders": true
             })
         );
 

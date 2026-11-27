@@ -531,16 +531,24 @@ pub struct ModelCatalog {
     state: Arc<RwLock<CatalogState>>,
     config: ProxyConfig,
     http: reqwest::Client,
+    http_no_redirect: reqwest::Client,
 }
 
 impl ModelCatalog {
     /// Create a new catalog seeded with built-in default models.
     pub fn new(config: ProxyConfig, http: reqwest::Client) -> Self {
+        let http_no_redirect = crate::auth::build_http_client(
+            CATALOG_REQUEST_TIMEOUT,
+            config.enable_system_trust_store,
+            false,
+        )
+        .unwrap_or_else(|_| http.clone());
         let initial = CatalogState::from_models(builtin_default_models(), None);
         Self {
             state: Arc::new(RwLock::new(initial)),
             config,
             http,
+            http_no_redirect,
         }
     }
 
@@ -560,15 +568,23 @@ impl ModelCatalog {
         follow_redirects: bool,
     ) -> Result<usize, ProxyError> {
         let client = if follow_redirects {
-            self.http.clone()
+            &self.http
         } else {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(CATALOG_REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_else(|_| self.http.clone())
+            &self.http_no_redirect
         };
+        self.refresh_with_client(client, api_base, user_agent, headers)
+            .await
+    }
 
+    /// Fetch `/model-catalog?surface=vibe-code` and `/models` using an explicit HTTP client
+    /// (allowing per-account proxy routing and redirect policy).
+    pub async fn refresh_with_client(
+        &self,
+        client: &reqwest::Client,
+        api_base: &str,
+        user_agent: &str,
+        headers: &[(String, String)],
+    ) -> Result<usize, ProxyError> {
         let mut header_map = HeaderMap::new();
         if let Ok(ua) = HeaderValue::from_str(user_agent) {
             header_map.insert(USER_AGENT, ua);
@@ -587,8 +603,8 @@ impl ModelCatalog {
         let models_url = format!("{base}/models");
 
         let (catalog_res, models_res) = tokio::join!(
-            fetch_json_with_timeout(&client, &catalog_url, &header_map),
-            fetch_json_with_timeout(&client, &models_url, &header_map),
+            fetch_json_with_timeout(client, &catalog_url, &header_map),
+            fetch_json_with_timeout(client, &models_url, &header_map),
         );
 
         let catalog_models = catalog_res.and_then(|v| parse_model_catalog_response(&v));

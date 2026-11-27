@@ -267,3 +267,37 @@ fn load_vibe_config_toml(vibe_home: &Path) -> Option<VibeConfigToml> {
     let raw = std::fs::read_to_string(path).ok()?;
     toml::from_str(&raw).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_origin_strips_version_prefix() {
+        assert_eq!(
+            server_origin_from_api_base("https://api.mistral.ai/v1"),
+            "https://api.mistral.ai"
+        );
+        assert_eq!(
+            server_origin_from_api_base("https://api.eu.mistral.ai/v1/"),
+            "https://api.eu.mistral.ai"
+        );
+        assert_eq!(
+            server_origin_from_api_base("http://127.0.0.1:8080/proxy/v1"),
+            "http://127.0.0.1:8080/proxy"
+        );
+        assert_eq!(
+            server_origin_from_api_base("https://api.mistral.ai"),
+            "https://api.mistral.ai"
+        );
+    }
+
+    #[test]
+    fn user_agent_matches_mistral_vibe() {
+        assert_eq!(
+            mistral_vibe_user_agent(),
+            format!("mistral-client-python/Mistral-Vibe/{VIBE_VERSION}")
+        );
+    }
+}
+
