@@ -20,6 +20,7 @@ use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 use miserable_proxy::{
+    accounts::AccountPool,
     auth::{AuthManager, CredentialKind, CredentialSource, ResolvedCredential},
     catalog::ModelCatalog,
     config::ProxyConfig,
@@ -401,13 +402,16 @@ async fn build_test_proxy(
     let catalog = Arc::new(ModelCatalog::new(cfg.clone(), http));
     let creds: Arc<dyn CredentialProvider> = Arc::new(StaticCreds("test-mistral-key".to_owned()));
     let upstream = Arc::new(MistralUpstreamClient::new(cfg.clone(), creds).unwrap());
+    let accounts = Arc::new(AccountPool::empty(cfg.clone(), Arc::clone(&auth)));
 
-    let state = Arc::new(AppState {
-        config: cfg,
+    let state = Arc::new(AppState::new(
+        cfg,
         auth,
         catalog,
         upstream,
-    });
+        accounts,
+        "http://127.0.0.1:8787",
+    ));
     build_router(state)
 }
 

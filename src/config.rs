@@ -1,6 +1,7 @@
 //! Configuration constants, defaults, and ~/.vibe/config.toml reading.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,7 +41,7 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_RETRY_MAX_ELAPSED_SECS: u64 = 300;
 
 /// Runtime configuration for the proxy server and CLI commands.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProxyConfig {
     /// Upstream Mistral API base URL (e.g. `https://api.mistral.ai/v1`).
     pub api_base: String,
@@ -56,6 +57,10 @@ pub struct ProxyConfig {
     pub env_file: Option<PathBuf>,
     /// Custom Mistral Vibe home directory (defaults to `$VIBE_HOME` or `~/.vibe`).
     pub vibe_home: PathBuf,
+    /// Path to persisted multi-account store (`accounts.json`).
+    pub accounts_file: PathBuf,
+    /// Optional directory containing static Web UI assets (`web-dist`).
+    pub ui_dir: Option<PathBuf>,
     /// Whether to force OIDC auth mode (`VIBE_CLI_OIDC_ENABLED=1`).
     pub oidc_enabled: bool,
     /// Overall HTTP request timeout.
@@ -78,6 +83,38 @@ pub struct ProxyConfig {
     pub allow_origin_rewrite: bool,
     /// When true, do not replace `api_base` from `/api/vibe/whoami`.
     pub preserve_api_base: bool,
+}
+
+impl fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyConfig")
+            .field("api_base", &self.api_base)
+            .field("console_base_url", &self.console_base_url)
+            .field("vibe_base_url", &self.vibe_base_url)
+            .field(
+                "explicit_api_key",
+                &self.explicit_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "proxy_api_key",
+                &self.proxy_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("env_file", &self.env_file)
+            .field("vibe_home", &self.vibe_home)
+            .field("accounts_file", &self.accounts_file)
+            .field("ui_dir", &self.ui_dir)
+            .field("oidc_enabled", &self.oidc_enabled)
+            .field("timeout", &self.timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("retry_max_elapsed", &self.retry_max_elapsed)
+            .field("normalize_tool_call_ids", &self.normalize_tool_call_ids)
+            .field("default_model", &self.default_model)
+            .field("user_agent", &self.user_agent)
+            .field("enable_system_trust_store", &self.enable_system_trust_store)
+            .field("allow_origin_rewrite", &self.allow_origin_rewrite)
+            .field("preserve_api_base", &self.preserve_api_base)
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -143,6 +180,11 @@ impl ProxyConfig {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
 
+        let accounts_file = default_accounts_file_path(&vibe_home);
+        let ui_dir = std::env::var_os("MISERABLE_PROXY_UI_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
         Self {
             api_base: api_base.trim_end_matches('/').to_owned(),
             console_base_url: console_base_url.trim_end_matches('/').to_owned(),
@@ -153,6 +195,8 @@ impl ProxyConfig {
                 .filter(|s| !s.trim().is_empty()),
             env_file: None,
             vibe_home,
+            accounts_file,
+            ui_dir,
             oidc_enabled,
             timeout: Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
             stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
@@ -213,6 +257,21 @@ pub fn resolve_vibe_home() -> PathBuf {
     home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".vibe")
+}
+
+/// Resolve the default persisted accounts file path:
+/// 1. `$MISERABLE_PROXY_ACCOUNTS_FILE` if set and non-empty
+/// 2. `$MISERABLE_PROXY_HOME/accounts.json` if set and non-empty
+/// 3. `$VIBE_HOME/miserable-proxy/accounts.json`
+pub fn default_accounts_file_path(vibe_home: &Path) -> PathBuf {
+    if let Some(file) = std::env::var_os("MISERABLE_PROXY_ACCOUNTS_FILE").filter(|v| !v.is_empty())
+    {
+        return PathBuf::from(file);
+    }
+    if let Some(home) = std::env::var_os("MISERABLE_PROXY_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join("accounts.json");
+    }
+    vibe_home.join("miserable-proxy").join("accounts.json")
 }
 
 /// Resolve the current user's home directory across Windows, macOS, and Linux.

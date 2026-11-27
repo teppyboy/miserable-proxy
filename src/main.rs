@@ -2,31 +2,31 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Command as ProcessCommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::{fmt, EnvFilter};
 
 use miserable_proxy::{
+    accounts::{AccountPool, NewAccountInput, RoutingStrategy, UpdateAccountInput},
     auth::{
         whoami::{derive_user_plan, sanitize_tenant_url},
         AuthManager, CredentialKind,
     },
     catalog::ModelCatalog,
-    config::{
-        ProxyConfig, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, VIBE_VERSION,
-    },
+    config::{ProxyConfig, DEFAULT_LISTEN_HOST, DEFAULT_LISTEN_PORT, VIBE_VERSION},
     server::{
         self,
         pi_config::{
             build_pi_models_file_json, default_pi_models_path, merge_into_pi_models_file,
             PiProviderOptions,
         },
-        routes::AppState,
+        routes::{refresh_catalog_now, AppState},
     },
-    upstream::{CredentialProvider, MistralUpstreamClient},
+    upstream::MistralUpstreamClient,
 };
 
 #[derive(Debug, Parser)]
@@ -43,6 +43,10 @@ struct Cli {
     /// Path to an additional .env file to load credentials from.
     #[arg(long, global = true)]
     env_file: Option<PathBuf>,
+
+    /// Path to persisted multi-account pool JSON file (accounts.json).
+    #[arg(long, global = true, env = "MISERABLE_PROXY_ACCOUNTS_FILE")]
+    accounts_file: Option<PathBuf>,
 
     /// Override upstream Mistral API base URL (default: https://api.mistral.ai/v1).
     #[arg(long, global = true)]
@@ -78,6 +82,10 @@ enum Command {
     Models(ModelsArgs),
     /// Generate or merge a Pi Coding Agent models.json provider entry.
     PiConfig(PiConfigArgs),
+    /// Manage the multi-account / multi-API-key pool and per-account proxies.
+    Accounts(AccountsArgs),
+    /// Launch the native Rune desktop dashboard or open the Web UI in your browser.
+    Ui(UiArgs),
 }
 
 #[derive(Debug, Args)]
@@ -90,7 +98,7 @@ struct ServeArgs {
     #[arg(long, env = "MISERABLE_PROXY_PORT", default_value_t = DEFAULT_LISTEN_PORT)]
     port: u16,
 
-    /// Optional bearer token required from downstream clients (Pi).
+    /// Optional bearer token required from downstream clients (Pi) and Admin API.
     #[arg(long, env = "MISERABLE_PROXY_API_KEY")]
     proxy_api_key: Option<String>,
 
@@ -109,6 +117,10 @@ struct ServeArgs {
     /// Skip fetching the remote model catalog during startup.
     #[arg(long)]
     no_startup_catalog_refresh: bool,
+
+    /// Directory containing the built Rune Web UI static bundle (`web-dist`).
+    #[arg(long, env = "MISERABLE_PROXY_UI_DIR")]
+    ui_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -168,39 +180,101 @@ struct PiConfigArgs {
     path: Option<PathBuf>,
 }
 
-/// Adapter bridging `AuthManager` to `upstream::CredentialProvider`.
-struct AuthCredentialAdapter(Arc<AuthManager>);
+#[derive(Debug, Args)]
+struct AccountsArgs {
+    #[command(subcommand)]
+    action: AccountCommand,
+}
 
-impl CredentialProvider for AuthCredentialAdapter {
-    fn resolve<'a>(
-        &'a self,
-        target_url: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        miserable_proxy::auth::ResolvedCredential,
-                        miserable_proxy::error::ProxyError,
-                    >,
-                > + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move { self.0.resolve(target_url).await })
-    }
+#[derive(Debug, Subcommand)]
+enum AccountCommand {
+    /// List configured accounts in the pool (keys and proxy passwords are always redacted).
+    List,
+    /// Add a new API-key account to the persistent pool.
+    Add(AccountAddArgs),
+    /// Remove an account by ID.
+    Remove {
+        /// Account ID (e.g. `acc_1a2b3c4d`).
+        id: String,
+    },
+    /// Enable an account by ID.
+    Enable {
+        /// Account ID.
+        id: String,
+    },
+    /// Disable an account by ID.
+    Disable {
+        /// Account ID.
+        id: String,
+    },
+    /// Set or clear a per-account HTTP/HTTPS/SOCKS5 proxy URL.
+    SetProxy(AccountSetProxyArgs),
+    /// Test an account's credential and proxy live against Mistral Console / API.
+    Test {
+        /// Account ID.
+        id: String,
+    },
+    /// Set the pool routing strategy (`round_robin`, `priority_failover`, `least_used`).
+    Strategy {
+        /// Routing strategy name.
+        strategy: String,
+    },
+}
 
-    fn on_unauthorized<'a>(
-        &'a self,
-        observed_revision: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<bool, miserable_proxy::error::ProxyError>>
-                + Send
-                + 'a,
-        >,
-    > {
-        Box::pin(async move { self.0.on_unauthorized(observed_revision).await })
-    }
+#[derive(Debug, Args)]
+struct AccountAddArgs {
+    /// Human-readable label for this account.
+    #[arg(long)]
+    label: String,
+
+    /// Mistral API key.
+    #[arg(long)]
+    api_key: String,
+
+    /// Optional per-account proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+    #[arg(long)]
+    proxy: Option<String>,
+
+    /// Optional per-account Mistral API base URL override.
+    #[arg(long)]
+    api_base: Option<String>,
+
+    /// Optional per-account Mistral Console base URL override.
+    #[arg(long)]
+    console_url: Option<String>,
+
+    /// Routing priority (lower = higher priority; default 100).
+    #[arg(long, default_value_t = 100)]
+    priority: u32,
+
+    /// Round-robin weight (>= 1; default 1).
+    #[arg(long, default_value_t = 1)]
+    weight: u32,
+}
+
+#[derive(Debug, Args)]
+struct AccountSetProxyArgs {
+    /// Account ID.
+    id: String,
+
+    /// Proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+    #[arg(long, conflicts_with = "clear")]
+    proxy: Option<String>,
+
+    /// Clear any configured proxy for this account.
+    #[arg(long, conflicts_with = "proxy")]
+    clear: bool,
+}
+
+#[derive(Debug, Args)]
+struct UiArgs {
+    /// Running miserable-proxy server URL.
+    #[arg(long, default_value = "http://127.0.0.1:8787")]
+    server: String,
+
+    /// Force opening the Web UI in the default browser instead of launching native `miserable-ui`.
+    #[arg(long)]
+    web: bool,
 }
 
 #[tokio::main]
@@ -214,6 +288,9 @@ async fn main() -> Result<()> {
     }
     if let Some(env_file) = cli.env_file {
         config.env_file = Some(env_file);
+    }
+    if let Some(accounts_file) = cli.accounts_file {
+        config.accounts_file = accounts_file;
     }
     if let Some(upstream) = cli.upstream {
         config.api_base = upstream.trim_end_matches('/').to_owned();
@@ -233,6 +310,8 @@ async fn main() -> Result<()> {
         Command::Status => cmd_status(config).await,
         Command::Models(args) => cmd_models(config, args).await,
         Command::PiConfig(args) => cmd_pi_config(config, args).await,
+        Command::Accounts(args) => cmd_accounts(config, args).await,
+        Command::Ui(args) => cmd_ui(args),
     }
 }
 
@@ -272,7 +351,9 @@ async fn refresh_catalog_best_effort(
         .await
     {
         Ok(count) => tracing::info!(models = count, "loaded Mistral Vibe model catalog"),
-        Err(err) => tracing::warn!(error = %err, "failed to refresh model catalog; using built-in defaults"),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to refresh model catalog; using built-in defaults")
+        }
     }
 }
 
@@ -289,24 +370,16 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if let Some(secs) = args.timeout_secs {
         config.timeout = Duration::from_secs(secs);
     }
+    if let Some(ui_dir) = args.ui_dir {
+        config.ui_dir = Some(ui_dir);
+    }
 
     let mut auth = Arc::new(AuthManager::new(config.clone())?);
-    let http = miserable_proxy::auth::build_http_client(
-        Duration::from_secs(15),
-        config.enable_system_trust_store,
-        true,
-    )?;
-    let catalog = Arc::new(ModelCatalog::new(config.clone(), http));
 
-    // Verify credentials early and report clearly if missing (still start server if user wants /health).
-    match auth.resolve(&config.api_base).await {
-        Ok(cred) => {
-            tracing::info!(
-                kind = ?cred.kind,
-                source = ?cred.source,
-                "resolved Mistral Vibe credentials"
-            );
-            if !config.preserve_api_base && cred.kind == CredentialKind::ApiKey {
+    // Best-effort tenant api_base adoption when no persisted multi-account store exists yet.
+    if !config.preserve_api_base && !config.accounts_file.exists() {
+        if let Ok(cred) = auth.resolve(&config.api_base).await {
+            if cred.kind == CredentialKind::ApiKey {
                 if let Ok(Ok(info)) =
                     tokio::time::timeout(Duration::from_secs(5), auth.whoami()).await
                 {
@@ -329,28 +402,56 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
                     }
                 }
             }
-            if !args.no_startup_catalog_refresh {
-                refresh_catalog_best_effort(&config, &auth, &catalog).await;
-            }
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, "starting proxy without active Mistral credentials");
         }
     }
 
-    let cred_provider: Arc<dyn CredentialProvider> = Arc::new(AuthCredentialAdapter(Arc::clone(&auth)));
-    let upstream = Arc::new(MistralUpstreamClient::new(config.clone(), cred_provider)?);
+    let accounts = Arc::new(AccountPool::load_or_seed(config.clone(), Arc::clone(&auth)).await?);
+    let pool_stats = accounts.stats();
+    if pool_stats.accounts_enabled > 0 {
+        tracing::info!(
+            accounts_total = pool_stats.accounts_total,
+            accounts_enabled = pool_stats.accounts_enabled,
+            routing_strategy = %pool_stats.routing_strategy,
+            "initialized Mistral account pool"
+        );
+    } else {
+        tracing::warn!(
+            "starting proxy with zero enabled Mistral accounts; add accounts via CLI or /ui"
+        );
+    }
 
-    let state = Arc::new(AppState {
-        config: config.clone(),
-        auth,
-        catalog,
-        upstream,
-    });
+    let http = miserable_proxy::auth::build_http_client(
+        Duration::from_secs(15),
+        config.enable_system_trust_store,
+        true,
+    )?;
+    let catalog = Arc::new(ModelCatalog::new(config.clone(), http));
+    let upstream = Arc::new(MistralUpstreamClient::with_account_pool(
+        config.clone(),
+        Arc::clone(&accounts),
+    )?);
 
     let addr: SocketAddr = format!("{}:{}", args.host, args.port)
         .parse()
         .with_context(|| format!("invalid bind address {}:{}", args.host, args.port))?;
+    let listen_url = format!("http://{addr}");
+
+    let state = Arc::new(AppState::new(
+        config.clone(),
+        auth,
+        catalog,
+        upstream,
+        accounts,
+        listen_url.clone(),
+    ));
+
+    if !args.no_startup_catalog_refresh
+        && pool_stats.accounts_enabled > 0
+        && refresh_catalog_now(&state).await
+    {
+        let count = state.catalog.list_models().await.len();
+        tracing::info!(models = count, "loaded Mistral Vibe model catalog");
+    }
 
     if !addr.ip().is_loopback() && config.proxy_api_key.is_none() {
         tracing::warn!(
@@ -361,7 +462,8 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
 
     tracing::info!(
         listen = %addr,
-        endpoint = %format!("http://{addr}/v1"),
+        endpoint = %format!("{listen_url}/v1"),
+        ui = %format!("{listen_url}/ui"),
         upstream = %config.api_base,
         vibe_version = VIBE_VERSION,
         auth_required = config.proxy_api_key.is_some(),
@@ -422,6 +524,7 @@ async fn cmd_status(config: ProxyConfig) -> Result<()> {
     let auth = AuthManager::new(config.clone())?;
     println!("Upstream API base : {}", config.api_base);
     println!("Console base URL  : {}", config.console_base_url);
+    println!("Accounts store    : {}", config.accounts_file.display());
     println!("Vibe User-Agent   : {}", config.user_agent);
 
     match auth.resolve(&config.api_base).await {
@@ -432,7 +535,10 @@ async fn cmd_status(config: ProxyConfig) -> Result<()> {
             };
             println!("Credential status : ready ({kind})");
             println!("Credential source : {:?}", cred.source);
-            println!("Revision (sha256) : {}", &cred.revision[..16.min(cred.revision.len())]);
+            println!(
+                "Revision (sha256) : {}",
+                &cred.revision[..16.min(cred.revision.len())]
+            );
 
             match auth.whoami().await {
                 Ok(info) => {
@@ -545,4 +651,219 @@ async fn cmd_pi_config(config: ProxyConfig, args: PiConfigArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&json)?);
     }
     Ok(())
+}
+
+async fn cmd_accounts(config: ProxyConfig, args: AccountsArgs) -> Result<()> {
+    let auth = Arc::new(AuthManager::new(config.clone())?);
+
+    match args.action {
+        AccountCommand::List => {
+            let pool = AccountPool::load_or_seed(config.clone(), auth).await?;
+            let summaries = pool.list_summaries();
+            println!(
+                "Store: {} | Strategy: {}",
+                pool.store_path().display(),
+                pool.routing_strategy()
+            );
+            if summaries.is_empty() {
+                println!("No accounts configured.");
+                return Ok(());
+            }
+            println!(
+                "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<10}",
+                "ID", "LABEL", "KIND", "KEY PREVIEW", "PROXY", "PRIORITY", "ENABLED", "HEALTH"
+            );
+            println!("{}", "-".repeat(120));
+            for acc in summaries {
+                let proxy = acc.proxy_url_display.as_deref().unwrap_or("-");
+                println!(
+                    "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<10}",
+                    acc.id,
+                    truncate_col(&acc.label, 20),
+                    acc.kind,
+                    acc.key_preview,
+                    truncate_col(proxy, 28),
+                    acc.priority,
+                    if acc.enabled { "yes" } else { "no" },
+                    acc.health,
+                );
+            }
+        }
+        AccountCommand::Add(add) => {
+            let pool = AccountPool::from_store_only(config, auth)?;
+            let summary = pool.add_account(NewAccountInput {
+                label: add.label,
+                api_key: add.api_key,
+                proxy_url: add.proxy,
+                api_base: add.api_base,
+                console_base_url: add.console_url,
+                priority: Some(add.priority),
+                weight: Some(add.weight),
+                enabled: Some(true),
+                plan: None,
+                workspace_name: None,
+                email: None,
+            })?;
+            println!(
+                "Added account `{}` ({}) [key: {}, proxy: {}, priority: {}]",
+                summary.id,
+                summary.label,
+                summary.key_preview,
+                summary.proxy_url_display.as_deref().unwrap_or("direct"),
+                summary.priority
+            );
+        }
+        AccountCommand::Remove { id } => {
+            let pool = AccountPool::from_store_only(config, auth)?;
+            pool.delete_account(&id)?;
+            println!("Removed account `{id}`.");
+        }
+        AccountCommand::Enable { id } => {
+            let pool = AccountPool::from_store_only(config, auth)?;
+            let summary = pool.update_account(
+                &id,
+                UpdateAccountInput {
+                    enabled: Some(true),
+                    ..UpdateAccountInput::default()
+                },
+            )?;
+            println!("Enabled account `{}` ({}).", summary.id, summary.label);
+        }
+        AccountCommand::Disable { id } => {
+            let pool = AccountPool::from_store_only(config, auth)?;
+            let summary = pool.update_account(
+                &id,
+                UpdateAccountInput {
+                    enabled: Some(false),
+                    ..UpdateAccountInput::default()
+                },
+            )?;
+            println!("Disabled account `{}` ({}).", summary.id, summary.label);
+        }
+        AccountCommand::SetProxy(set) => {
+            let pool = AccountPool::from_store_only(config, auth)?;
+            let proxy_update = if set.clear {
+                Some(String::new())
+            } else if let Some(url) = set.proxy {
+                Some(url)
+            } else {
+                bail!("Provide either `--proxy <URL>` or `--clear`");
+            };
+            let summary = pool.update_account(
+                &set.id,
+                UpdateAccountInput {
+                    proxy_url: proxy_update,
+                    ..UpdateAccountInput::default()
+                },
+            )?;
+            println!(
+                "Updated proxy for `{}` ({}): {}",
+                summary.id,
+                summary.label,
+                summary.proxy_url_display.as_deref().unwrap_or("direct")
+            );
+        }
+        AccountCommand::Test { id } => {
+            let pool = AccountPool::load_or_seed(config, auth).await?;
+            let res = pool.test_account(&id).await?;
+            if res.ok {
+                println!(
+                    "OK: account `{}` ({}) responded in {}ms (status: {}, plan: {})",
+                    res.account.id,
+                    res.account.label,
+                    res.latency_ms,
+                    res.status_code
+                        .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+                    res.plan.as_deref().unwrap_or("-"),
+                );
+            } else {
+                println!(
+                    "FAILED: account `{}` ({}) after {}ms (status: {}): {}",
+                    res.account.id,
+                    res.account.label,
+                    res.latency_ms,
+                    res.status_code
+                        .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+                    res.error.as_deref().unwrap_or("unknown error"),
+                );
+                bail!("account test failed");
+            }
+        }
+        AccountCommand::Strategy { strategy } => {
+            let parsed: RoutingStrategy = strategy.parse()?;
+            let pool = AccountPool::from_store_only(config, auth)?;
+            pool.set_routing_strategy(parsed)?;
+            println!("Routing strategy updated to `{parsed}`.");
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_ui(args: UiArgs) -> Result<()> {
+    let server_base = args.server.trim().trim_end_matches('/');
+    let ui_url = format!("{server_base}/ui");
+
+    if !args.web {
+        if let Some(native_bin) = find_native_ui_binary() {
+            println!(
+                "Launching native Rune dashboard `{}` (server: {server_base})...",
+                native_bin.display()
+            );
+            ProcessCommand::new(&native_bin)
+                .arg("--server")
+                .arg(server_base)
+                .env("MISERABLE_PROXY_SERVER", server_base)
+                .spawn()
+                .with_context(|| format!("failed to launch `{}`", native_bin.display()))?;
+            return Ok(());
+        }
+    }
+
+    println!("Opening Web UI at {ui_url}");
+    if let Err(err) = open::that_detached(&ui_url) {
+        tracing::warn!(error = %err, "could not automatically open browser");
+        println!("Open this URL in your browser: {ui_url}");
+    }
+    Ok(())
+}
+
+fn find_native_ui_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let bin_name = "miserable-ui.exe";
+    #[cfg(not(target_os = "windows"))]
+    let bin_name = "miserable-ui";
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+fn truncate_col(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = chars[..max_chars - 1].iter().collect();
+    out.push('…');
+    out
 }

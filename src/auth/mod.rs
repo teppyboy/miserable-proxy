@@ -87,6 +87,17 @@ pub fn build_http_client(
     enable_system_trust_store: bool,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, ProxyError> {
+    build_http_client_with_proxy(timeout, enable_system_trust_store, follow_redirects, None)
+}
+
+/// Build a rustls-backed `reqwest::Client` honoring timeout, OS trust store, redirect policy,
+/// and an optional explicit per-account HTTP/HTTPS/SOCKS5 proxy URL.
+pub fn build_http_client_with_proxy(
+    timeout: Duration,
+    enable_system_trust_store: bool,
+    follow_redirects: bool,
+    proxy_url: Option<&str>,
+) -> Result<reqwest::Client, ProxyError> {
     let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .timeout(timeout)
@@ -95,6 +106,17 @@ pub fn build_http_client(
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+
+    if let Some(raw_proxy) = proxy_url {
+        let validated = crate::accounts::proxy::validate_proxy_url(raw_proxy)?;
+        let proxy = reqwest::Proxy::all(&validated).map_err(|err| {
+            ProxyError::InvalidRequest(format!(
+                "Invalid proxy URL `{}`: {err}",
+                crate::accounts::proxy::redact_proxy_url(&validated)
+            ))
+        })?;
+        builder = builder.proxy(proxy);
     }
 
     builder
@@ -523,7 +545,7 @@ impl AuthManager {
     }
 }
 
-fn make_api_key_credential(api_key: &str, source: CredentialSource) -> ResolvedCredential {
+pub(crate) fn make_api_key_credential(api_key: &str, source: CredentialSource) -> ResolvedCredential {
     let revision = credential_revision(CredentialKind::ApiKey, api_key, &[]);
     ResolvedCredential {
         kind: CredentialKind::ApiKey,

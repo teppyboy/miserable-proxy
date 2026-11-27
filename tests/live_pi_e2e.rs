@@ -13,6 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use miserable_proxy::{
+    accounts::AccountPool,
     auth::{AuthManager, ResolvedCredential},
     catalog::ModelCatalog,
     config::ProxyConfig,
@@ -109,13 +110,16 @@ async fn spawn_live_proxy() -> (String, Vec<miserable_proxy::catalog::ModelInfo>
     let upstream = Arc::new(
         MistralUpstreamClient::new(config.clone(), cred_provider).expect("upstream client"),
     );
+    let accounts = Arc::new(AccountPool::empty(config.clone(), Arc::clone(&auth)));
 
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(
         config,
         auth,
         catalog,
         upstream,
-    });
+        accounts,
+        "http://127.0.0.1:8787",
+    ));
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

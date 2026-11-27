@@ -30,6 +30,10 @@ pub enum ProxyError {
     #[error("model not found: {0}")]
     ModelNotFound(String),
 
+    /// Requested resource (account, session, etc.) was not found.
+    #[error("not found: {0}")]
+    NotFound(String),
+
     /// Upstream returned an HTTP error status.
     #[error("upstream error ({status}): {message}")]
     UpstreamHttp {
@@ -124,6 +128,18 @@ impl ProxyError {
                         error_type: "invalid_request_error".to_owned(),
                         param: Some("model".to_owned()),
                         code: Some("model_not_found".to_owned()),
+                    },
+                },
+                None,
+            ),
+            Self::NotFound(msg) => (
+                StatusCode::NOT_FOUND,
+                OpenAiErrorEnvelope {
+                    error: OpenAiErrorBody {
+                        message: msg.clone(),
+                        error_type: "not_found_error".to_owned(),
+                        param: None,
+                        code: Some("not_found".to_owned()),
                     },
                 },
                 None,

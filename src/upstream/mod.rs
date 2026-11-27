@@ -15,7 +15,8 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION,
 use reqwest::StatusCode;
 use tracing::{debug, warn};
 
-use crate::auth::ResolvedCredential;
+use crate::accounts::{AccountPool, SelectedAccount};
+use crate::auth::{build_http_client_with_proxy, ResolvedCredential};
 use crate::config::ProxyConfig;
 use crate::error::{parse_upstream_error_body, ProxyError};
 use crate::upstream::sse::{SseFrame, SseParser};
@@ -43,26 +44,36 @@ pub trait CredentialProvider: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<bool, ProxyError>> + Send + 'a>>;
 }
 
-/// Active upstream SSE stream along with Mistral's correlation ID if returned.
+/// Active upstream SSE stream along with Mistral's correlation ID and winning account ID.
 pub struct UpstreamStream {
     pub correlation_id: Option<String>,
+    pub account_id: Option<String>,
     pub frames: Pin<Box<dyn Stream<Item = Result<String, ProxyError>> + Send>>,
 }
 
-/// Non-streaming JSON response from Mistral along with correlation ID if returned.
+/// Non-streaming JSON response from Mistral along with correlation ID and winning account ID.
 #[derive(Debug, Clone)]
 pub struct UpstreamJson {
     pub body: serde_json::Value,
     pub correlation_id: Option<String>,
+    pub account_id: Option<String>,
+}
+
+#[derive(Clone)]
+enum UpstreamBackend {
+    SingleCredential {
+        client_follow: reqwest::Client,
+        client_no_redirect: reqwest::Client,
+        credentials: Arc<dyn CredentialProvider>,
+    },
+    AccountPool(Arc<AccountPool>),
 }
 
 /// Upstream HTTP/SSE transport client emulating Mistral Vibe's native backend.
 #[derive(Clone)]
 pub struct MistralUpstreamClient {
     config: ProxyConfig,
-    client_follow: reqwest::Client,
-    client_no_redirect: reqwest::Client,
-    credentials: Arc<dyn CredentialProvider>,
+    backend: UpstreamBackend,
 }
 
 impl std::fmt::Debug for MistralUpstreamClient {
@@ -78,7 +89,7 @@ impl std::fmt::Debug for MistralUpstreamClient {
 
 impl MistralUpstreamClient {
     /// Construct a new upstream client with both redirect-following (API key) and
-    /// no-redirect (OIDC user token) HTTP clients.
+    /// no-redirect (OIDC user token) HTTP clients using a single `CredentialProvider`.
     pub fn new(
         config: ProxyConfig,
         credentials: Arc<dyn CredentialProvider>,
@@ -87,9 +98,23 @@ impl MistralUpstreamClient {
         let client_no_redirect = build_http_client(&config, false)?;
         Ok(Self {
             config,
-            client_follow,
-            client_no_redirect,
-            credentials,
+            backend: UpstreamBackend::SingleCredential {
+                client_follow,
+                client_no_redirect,
+                credentials,
+            },
+        })
+    }
+
+    /// Construct a new upstream client backed by a multi-account [`AccountPool`] with
+    /// per-account proxy routing, automatic failover, and live telemetry.
+    pub fn with_account_pool(
+        config: ProxyConfig,
+        pool: Arc<AccountPool>,
+    ) -> Result<Self, ProxyError> {
+        Ok(Self {
+            config,
+            backend: UpstreamBackend::AccountPool(pool),
         })
     }
 
@@ -104,7 +129,20 @@ impl MistralUpstreamClient {
         payload: &serde_json::Value,
         affinity_id: Option<&str>,
     ) -> Result<UpstreamJson, ProxyError> {
-        let (response, correlation_id) = self.send_with_retry(payload, affinity_id, false).await?;
+        self.chat_completions_json_for_account(payload, affinity_id, None)
+            .await
+    }
+
+    /// Execute a non-streaming `/v1/chat/completions` request optionally pinned to `requested_account`.
+    pub async fn chat_completions_json_for_account(
+        &self,
+        payload: &serde_json::Value,
+        affinity_id: Option<&str>,
+        requested_account: Option<&str>,
+    ) -> Result<UpstreamJson, ProxyError> {
+        let (response, correlation_id, account_id) = self
+            .send_with_retry(payload, affinity_id, false, requested_account)
+            .await?;
         let raw_text = response.text().await.map_err(|err| {
             ProxyError::UpstreamTransport(format!("failed reading upstream response body: {err}"))
         })?;
@@ -114,6 +152,7 @@ impl MistralUpstreamClient {
         Ok(UpstreamJson {
             body,
             correlation_id,
+            account_id,
         })
     }
 
@@ -123,7 +162,20 @@ impl MistralUpstreamClient {
         payload: &serde_json::Value,
         affinity_id: Option<&str>,
     ) -> Result<UpstreamStream, ProxyError> {
-        let (response, correlation_id) = self.send_with_retry(payload, affinity_id, true).await?;
+        self.chat_completions_stream_for_account(payload, affinity_id, None)
+            .await
+    }
+
+    /// Execute a streaming `/v1/chat/completions` request optionally pinned to `requested_account`.
+    pub async fn chat_completions_stream_for_account(
+        &self,
+        payload: &serde_json::Value,
+        affinity_id: Option<&str>,
+        requested_account: Option<&str>,
+    ) -> Result<UpstreamStream, ProxyError> {
+        let (response, correlation_id, account_id) = self
+            .send_with_retry(payload, affinity_id, true, requested_account)
+            .await?;
         let idle_timeout = self.config.stream_idle_timeout;
 
         let stream = try_stream! {
@@ -172,6 +224,7 @@ impl MistralUpstreamClient {
 
         Ok(UpstreamStream {
             correlation_id,
+            account_id,
             frames: Box::pin(stream),
         })
     }
@@ -181,29 +234,70 @@ impl MistralUpstreamClient {
         payload: &serde_json::Value,
         affinity_id: Option<&str>,
         accept_sse: bool,
-    ) -> Result<(reqwest::Response, Option<String>), ProxyError> {
-        let url = self.chat_completions_url();
+        requested_account: Option<&str>,
+    ) -> Result<(reqwest::Response, Option<String>, Option<String>), ProxyError> {
         let body_bytes = serde_json::to_vec(payload).map_err(|err| {
             ProxyError::Internal(format!("failed to serialize upstream payload: {err}"))
         })?;
 
+        match &self.backend {
+            UpstreamBackend::SingleCredential {
+                client_follow,
+                client_no_redirect,
+                credentials,
+            } => {
+                let (resp, cid) = self
+                    .send_single_credential(
+                        client_follow,
+                        client_no_redirect,
+                        credentials.as_ref(),
+                        &body_bytes,
+                        affinity_id,
+                        accept_sse,
+                    )
+                    .await?;
+                Ok((resp, cid, None))
+            }
+            UpstreamBackend::AccountPool(pool) => {
+                self.send_via_account_pool(
+                    pool,
+                    &body_bytes,
+                    affinity_id,
+                    accept_sse,
+                    requested_account,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn send_single_credential(
+        &self,
+        client_follow: &reqwest::Client,
+        client_no_redirect: &reqwest::Client,
+        credentials: &dyn CredentialProvider,
+        body_bytes: &[u8],
+        affinity_id: Option<&str>,
+        accept_sse: bool,
+    ) -> Result<(reqwest::Response, Option<String>), ProxyError> {
+        let url = self.chat_completions_url();
         let started = Instant::now();
         let mut attempt: u32 = 0;
         let mut auth_retried = false;
 
         loop {
-            let cred = self.credentials.resolve(&url).await?;
+            let cred = credentials.resolve(&url).await?;
             let headers = self.build_headers(&cred, affinity_id, accept_sse)?;
             let client = if cred.follow_redirects {
-                &self.client_follow
+                client_follow
             } else {
-                &self.client_no_redirect
+                client_no_redirect
             };
 
             let send_result = client
                 .post(&url)
                 .headers(headers)
-                .body(body_bytes.clone())
+                .body(body_bytes.to_vec())
                 .send()
                 .await;
 
@@ -219,7 +313,7 @@ impl MistralUpstreamClient {
                     // HTTP 401: allow one immediate credential refresh retry.
                     if status == StatusCode::UNAUTHORIZED && !auth_retried {
                         auth_retried = true;
-                        let refreshed = self.credentials.on_unauthorized(&cred.revision).await?;
+                        let refreshed = credentials.on_unauthorized(&cred.revision).await?;
                         if refreshed {
                             debug!(
                                 correlation_id = ?correlation_id,
@@ -307,6 +401,331 @@ impl MistralUpstreamClient {
         }
     }
 
+    async fn send_via_account_pool(
+        &self,
+        pool: &AccountPool,
+        body_bytes: &[u8],
+        affinity_id: Option<&str>,
+        accept_sse: bool,
+        requested_account: Option<&str>,
+    ) -> Result<(reqwest::Response, Option<String>, Option<String>), ProxyError> {
+        let candidates = pool.select_candidates(requested_account)?;
+
+        if candidates.len() == 1 {
+            if let Some(selected) = candidates.first() {
+                return self
+                    .send_single_pool_account(pool, selected, body_bytes, affinity_id, accept_sse)
+                    .await;
+            }
+        }
+
+        // Multi-account failover: fail over immediately across healthy candidates without
+        // blocking the user on backoff sleeps.
+        let mut last_err: Option<ProxyError> = None;
+
+        for selected in candidates {
+            let api_base = selected
+                .api_base
+                .as_deref()
+                .unwrap_or(&self.config.api_base);
+            let url = chat_completions_url_from_base(api_base);
+
+            let mut auth_retried = false;
+            loop {
+                let cred = match pool.resolve_account_credential(&selected, &url).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        pool.record_failure(&selected.id, None, None, true, err.to_string());
+                        last_err = Some(err);
+                        break;
+                    }
+                };
+
+                let headers = self.build_headers(&cred, affinity_id, accept_sse)?;
+                let client = match pool
+                    .http_client_for(selected.proxy_url.as_deref(), cred.follow_redirects)
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        pool.record_failure(&selected.id, None, None, false, err.to_string());
+                        last_err = Some(err);
+                        break;
+                    }
+                };
+
+                let req_started = Instant::now();
+                match client
+                    .post(&url)
+                    .headers(headers)
+                    .body(body_bytes.to_vec())
+                    .send()
+                    .await
+                {
+                    Ok(response) => {
+                        let latency_ms = req_started.elapsed().as_millis() as u64;
+                        let status = response.status();
+                        let correlation_id = extract_correlation_id(response.headers());
+
+                        if status.is_success() {
+                            pool.record_success(&selected.id, latency_ms, status.as_u16(), 0, 0);
+                            return Ok((response, correlation_id, Some(selected.id)));
+                        }
+
+                        if status == StatusCode::UNAUTHORIZED && !auth_retried {
+                            auth_retried = true;
+                            if pool
+                                .on_account_unauthorized(&selected, &cred.revision)
+                                .await
+                                .unwrap_or(false)
+                            {
+                                debug!(
+                                    account_id = %selected.id,
+                                    "upstream returned 401; OIDC refreshed, retrying account once"
+                                );
+                                continue;
+                            }
+                        }
+
+                        let retry_after = parse_retry_after(response.headers());
+                        let raw_body = response.text().await.unwrap_or_default();
+                        let (message, error_type, code) = parse_upstream_error_body(&raw_body);
+
+                        // Client validation errors (400 / 422) must NOT penalize the account or fail over.
+                        if matches!(
+                            status,
+                            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                        ) {
+                            return Err(ProxyError::UpstreamHttp {
+                                status: status.as_u16(),
+                                message,
+                                error_type,
+                                code,
+                                correlation_id,
+                            });
+                        }
+
+                        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                            warn!(
+                                account_id = %selected.id,
+                                status = status.as_u16(),
+                                correlation_id = ?correlation_id,
+                                "account auth rejected; failing over to next healthy account"
+                            );
+                            pool.record_failure(
+                                &selected.id,
+                                Some(status.as_u16()),
+                                None,
+                                true,
+                                message.clone(),
+                            );
+                            last_err = Some(ProxyError::UpstreamAuth {
+                                status: status.as_u16(),
+                                message,
+                            });
+                            break;
+                        }
+
+                        warn!(
+                            account_id = %selected.id,
+                            status = status.as_u16(),
+                            correlation_id = ?correlation_id,
+                            "account upstream failure; failing over to next healthy account"
+                        );
+                        pool.record_failure(
+                            &selected.id,
+                            Some(status.as_u16()),
+                            retry_after,
+                            false,
+                            message.clone(),
+                        );
+                        last_err = Some(ProxyError::UpstreamHttp {
+                            status: status.as_u16(),
+                            message,
+                            error_type,
+                            code,
+                            correlation_id,
+                        });
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(
+                            account_id = %selected.id,
+                            error = %err,
+                            "account transport/proxy error; failing over to next healthy account"
+                        );
+                        let msg = format!("upstream request failed: {err}");
+                        pool.record_failure(&selected.id, None, None, false, msg.clone());
+                        last_err = Some(ProxyError::UpstreamTransport(msg));
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ProxyError::AuthRequired("No healthy Mistral accounts available".to_owned())
+        }))
+    }
+
+    async fn send_single_pool_account(
+        &self,
+        pool: &AccountPool,
+        selected: &SelectedAccount,
+        body_bytes: &[u8],
+        affinity_id: Option<&str>,
+        accept_sse: bool,
+    ) -> Result<(reqwest::Response, Option<String>, Option<String>), ProxyError> {
+        let api_base = selected
+            .api_base
+            .as_deref()
+            .unwrap_or(&self.config.api_base);
+        let url = chat_completions_url_from_base(api_base);
+
+        let started = Instant::now();
+        let mut attempt: u32 = 0;
+        let mut auth_retried = false;
+
+        loop {
+            let cred = pool.resolve_account_credential(selected, &url).await?;
+            let headers = self.build_headers(&cred, affinity_id, accept_sse)?;
+            let client =
+                pool.http_client_for(selected.proxy_url.as_deref(), cred.follow_redirects)?;
+
+            let req_started = Instant::now();
+            let send_result = client
+                .post(&url)
+                .headers(headers)
+                .body(body_bytes.to_vec())
+                .send()
+                .await;
+
+            match send_result {
+                Ok(response) => {
+                    let latency_ms = req_started.elapsed().as_millis() as u64;
+                    let status = response.status();
+                    let correlation_id = extract_correlation_id(response.headers());
+
+                    if status.is_success() {
+                        pool.record_success(&selected.id, latency_ms, status.as_u16(), 0, 0);
+                        return Ok((response, correlation_id, Some(selected.id.clone())));
+                    }
+
+                    if status == StatusCode::UNAUTHORIZED && !auth_retried {
+                        auth_retried = true;
+                        if pool
+                            .on_account_unauthorized(selected, &cred.revision)
+                            .await?
+                        {
+                            debug!(
+                                account_id = %selected.id,
+                                correlation_id = ?correlation_id,
+                                "upstream returned 401; credentials refreshed, retrying once"
+                            );
+                            continue;
+                        }
+                    }
+
+                    let retry_after = parse_retry_after(response.headers());
+                    if is_retryable_status(status) {
+                        attempt = attempt.saturating_add(1);
+                        if let Some(delay) = compute_retry_delay(
+                            attempt,
+                            retry_after,
+                            self.config.retry_max_elapsed,
+                            started.elapsed(),
+                        ) {
+                            warn!(
+                                account_id = %selected.id,
+                                status = status.as_u16(),
+                                attempt,
+                                delay_ms = delay.as_millis() as u64,
+                                correlation_id = ?correlation_id,
+                                "retryable upstream HTTP status; backing off before retry"
+                            );
+                            drop(response);
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let raw_body = response.text().await.unwrap_or_default();
+                    let (message, error_type, code) = parse_upstream_error_body(&raw_body);
+
+                    // Do not penalize account on 400/422 client validation errors.
+                    if matches!(
+                        status,
+                        StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+                    ) {
+                        return Err(ProxyError::UpstreamHttp {
+                            status: status.as_u16(),
+                            message,
+                            error_type,
+                            code,
+                            correlation_id,
+                        });
+                    }
+
+                    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                        pool.record_failure(
+                            &selected.id,
+                            Some(status.as_u16()),
+                            None,
+                            true,
+                            message.clone(),
+                        );
+                        return Err(ProxyError::UpstreamAuth {
+                            status: status.as_u16(),
+                            message,
+                        });
+                    }
+
+                    pool.record_failure(
+                        &selected.id,
+                        Some(status.as_u16()),
+                        retry_after,
+                        false,
+                        message.clone(),
+                    );
+                    return Err(ProxyError::UpstreamHttp {
+                        status: status.as_u16(),
+                        message,
+                        error_type,
+                        code,
+                        correlation_id,
+                    });
+                }
+                Err(err) => {
+                    if is_retryable_transport_error(&err) {
+                        attempt = attempt.saturating_add(1);
+                        if let Some(delay) = compute_retry_delay(
+                            attempt,
+                            None,
+                            self.config.retry_max_elapsed,
+                            started.elapsed(),
+                        ) {
+                            warn!(
+                                account_id = %selected.id,
+                                attempt,
+                                delay_ms = delay.as_millis() as u64,
+                                error = %err,
+                                "transient upstream transport error; backing off before retry"
+                            );
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            continue;
+                        }
+                    }
+                    let msg = format!("upstream request failed: {err}");
+                    pool.record_failure(&selected.id, None, None, false, msg.clone());
+                    return Err(ProxyError::UpstreamTransport(msg));
+                }
+            }
+        }
+    }
+
     fn build_headers(
         &self,
         cred: &ResolvedCredential,
@@ -382,18 +801,12 @@ fn build_http_client(
     config: &ProxyConfig,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, ProxyError> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(config.timeout)
-        .tls_built_in_webpki_certs(true)
-        .tls_built_in_native_certs(config.enable_system_trust_store);
-
-    if !follow_redirects {
-        builder = builder.redirect(reqwest::redirect::Policy::none());
-    }
-
-    builder
-        .build()
-        .map_err(|err| ProxyError::Config(format!("failed to construct HTTP client: {err}")))
+    build_http_client_with_proxy(
+        config.timeout,
+        config.enable_system_trust_store,
+        follow_redirects,
+        None,
+    )
 }
 
 /// Resolve `{api_base}` into the full `/chat/completions` URL.
