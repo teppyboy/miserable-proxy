@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Body,
     extract::{rejection::JsonRejection, Path as AxumPath, Query, State},
-    http::{header, HeaderName, HeaderValue, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
+use bytes::Bytes;
 use chrono::Utc;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,7 @@ use crate::catalog::ModelInfo;
 use crate::config::VIBE_VERSION;
 use crate::error::ProxyError;
 use crate::server::{
+    embedded_ui,
     pi_config::{
         build_pi_models_file_json, default_pi_models_path, merge_into_pi_models_file,
         PiProviderOptions,
@@ -859,37 +861,174 @@ pub fn resolve_ui_dir(configured: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Describe which Web UI asset source is currently active.
+pub fn active_ui_mode(configured: Option<&Path>) -> &'static str {
+    if configured.is_some() {
+        "custom-dir"
+    } else if embedded_ui::has_embedded_ui() {
+        "embedded"
+    } else if resolve_ui_dir(None).is_some() {
+        "disk-dir"
+    } else {
+        "fallback"
+    }
+}
+
 /// `GET /ui` and `GET /ui/`
-pub async fn serve_ui_index(State(state): State<Arc<AppState>>) -> Response {
-    serve_ui_relative(&state, "index.html", true).await
+pub async fn serve_ui_index(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    serve_ui_relative(&state, &headers, "index.html", true).await
 }
 
 /// `GET /ui/{*path}`
 pub async fn serve_ui_asset(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed.is_empty() {
-        return serve_ui_relative(&state, "index.html", true).await;
+        return serve_ui_relative(&state, &headers, "index.html", true).await;
     }
-    serve_ui_relative(&state, trimmed, false).await
+    serve_ui_relative(&state, &headers, trimmed, false).await
 }
 
-async fn serve_ui_relative(state: &AppState, raw_rel: &str, is_index: bool) -> Response {
+async fn serve_ui_relative(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_rel: &str,
+    is_index: bool,
+) -> Response {
     let Some(rel_path) = sanitize_ui_relative_path(raw_rel) else {
         return (StatusCode::BAD_REQUEST, "Invalid UI asset path").into_response();
     };
-
-    let Some(ui_dir) = resolve_ui_dir(state.config.ui_dir.as_deref()) else {
-        return if is_index {
-            fallback_ui_html(state)
-        } else {
-            (StatusCode::NOT_FOUND, "UI asset not found").into_response()
-        };
+    let Some(rel_key) = normalized_rel_key(&rel_path) else {
+        return (StatusCode::BAD_REQUEST, "Invalid UI asset path").into_response();
     };
 
-    let candidate = ui_dir.join(&rel_path);
+    // 1. Explicit `--ui-dir`: serve strictly from disk.
+    if let Some(ui_dir) = state.config.ui_dir.as_deref() {
+        return serve_ui_from_disk(state, ui_dir, &rel_path, is_index).await;
+    }
+
+    // 2. Build-time embedded Web UI assets.
+    if embedded_ui::has_embedded_ui() {
+        return match embedded_ui::lookup_embedded_asset(&rel_key) {
+            Some(asset) => serve_embedded_asset(headers, asset),
+            None => (StatusCode::NOT_FOUND, "UI asset not found").into_response(),
+        };
+    }
+
+    // 3. Auto-discovered disk directory (`./web-dist` or `<exe_dir>/web-dist`).
+    if let Some(ui_dir) = resolve_ui_dir(None) {
+        return serve_ui_from_disk(state, &ui_dir, &rel_path, is_index).await;
+    }
+
+    // 4. Built-in HTML fallback when no bundle is available.
+    if is_index {
+        fallback_ui_html(state)
+    } else {
+        (StatusCode::NOT_FOUND, "UI asset not found").into_response()
+    }
+}
+
+fn normalized_rel_key(rel_path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => parts.push(part.to_str()?),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn serve_embedded_asset(headers: &HeaderMap, asset: &'static embedded_ui::EmbeddedAsset) -> Response {
+    let etag_header = HeaderValue::from_str(asset.etag);
+
+    if embedded_ui::etag_matches(headers, asset.etag) {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+            .header(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            )
+            .header(
+                HeaderName::from_static("content-security-policy"),
+                HeaderValue::from_static("frame-ancestors 'none'"),
+            );
+        if let Ok(etag) = etag_header {
+            builder = builder.header(header::ETAG, etag);
+        }
+        if asset.is_gzip {
+            builder = builder.header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    let (body, send_gzip_encoding) = if asset.is_gzip {
+        if embedded_ui::accepts_gzip(headers) {
+            (Body::from(Bytes::from_static(asset.data)), true)
+        } else {
+            match embedded_ui::decompress_gzip(asset.data) {
+                Ok(decompressed) => (Body::from(decompressed), false),
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to decompress embedded UI asset",
+                    )
+                        .into_response();
+                }
+            }
+        }
+    } else {
+        (Body::from(Bytes::from_static(asset.data)), false)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(asset.content_type),
+        )
+        .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
+        .header(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        )
+        .header(
+            HeaderName::from_static("content-security-policy"),
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+
+    if let Ok(etag) = etag_header {
+        builder = builder.header(header::ETAG, etag);
+    }
+    if asset.is_gzip {
+        builder = builder.header(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if send_gzip_encoding {
+        builder = builder.header(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn serve_ui_from_disk(
+    state: &AppState,
+    ui_dir: &Path,
+    rel_path: &Path,
+    is_index: bool,
+) -> Response {
+    let candidate = ui_dir.join(rel_path);
     if !candidate.is_file() {
         return if is_index {
             fallback_ui_html(state)
@@ -900,7 +1039,7 @@ async fn serve_ui_relative(state: &AppState, raw_rel: &str, is_index: bool) -> R
 
     // Verify canonicalized path stays strictly inside canonicalized ui_dir (prevents symlink escape).
     let (Ok(canon_root), Ok(canon_file)) = (
-        tokio::fs::canonicalize(&ui_dir).await,
+        tokio::fs::canonicalize(ui_dir).await,
         tokio::fs::canonicalize(&candidate).await,
     ) else {
         return (StatusCode::NOT_FOUND, "UI asset not found").into_response();
