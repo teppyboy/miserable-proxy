@@ -515,7 +515,7 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if let Some(secs) = args.timeout_secs {
         config.timeout = Duration::from_secs(secs);
     }
-    if let Some(ui_dir) = args.ui_dir {
+    if let Some(ui_dir) = args.ui_dir.filter(|p| !p.as_os_str().is_empty()) {
         config.ui_dir = Some(ui_dir);
     }
 

@@ -10,6 +10,7 @@ OUT_DIR="web-dist"
 DEV=0
 OPT=0
 NO_HTML=0
+LOCKED=0
 
 usage() {
   cat <<'EOF'
@@ -22,6 +23,7 @@ Options:
   --dev         Build debug profile instead of release
   --opt         Run wasm-opt -Oz on app_bg.wasm (release builds only)
   --no-html     Do not write index.html
+  --locked      Pass --locked to cargo build and cargo metadata
   -h, --help    Show this help message and exit
 EOF
 }
@@ -56,6 +58,10 @@ while [ "$#" -gt 0 ]; do
       NO_HTML=1
       shift
       ;;
+    --locked)
+      LOCKED=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -78,7 +84,7 @@ if [ ! -f "$UI_MANIFEST" ]; then
 fi
 
 case "$OUT_DIR" in
-  /*)
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*)
     RESOLVED_OUT="$OUT_DIR"
     ;;
   *)
@@ -93,17 +99,22 @@ if ! command -v wasm-bindgen >/dev/null 2>&1; then
   exit 1
 fi
 
-if command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && python3 -c "import json, os, sys" >/dev/null 2>&1; then
   PYTHON_BIN="python3"
-elif command -v python >/dev/null 2>&1; then
+elif command -v python >/dev/null 2>&1 && python -c "import json, os, sys" >/dev/null 2>&1; then
   PYTHON_BIN="python"
 else
-  echo "[build-web-ui] Error: python3 not found on PATH (required to parse cargo metadata)" >&2
+  echo "[build-web-ui] Error: working python3/python not found on PATH (required to parse cargo metadata)" >&2
   exit 1
 fi
 
 BINDGEN_CLI_VERSION="$(wasm-bindgen --version | tr -d '\r')"
 echo "[build-web-ui] Using $BINDGEN_CLI_VERSION"
+
+LOCKED_ARGS=()
+if [ "$LOCKED" -eq 1 ]; then
+  LOCKED_ARGS+=(--locked)
+fi
 
 if [ "$DEV" -eq 1 ]; then
   PROFILE="debug"
@@ -111,7 +122,8 @@ if [ "$DEV" -eq 1 ]; then
   "$CARGO_BIN" build \
     --manifest-path "$UI_MANIFEST" \
     --lib \
-    --target wasm32-unknown-unknown
+    --target wasm32-unknown-unknown \
+    "${LOCKED_ARGS[@]}"
 else
   PROFILE="release"
   echo "[build-web-ui] Building miserable-ui ($PROFILE, wasm32-unknown-unknown)..."
@@ -124,19 +136,20 @@ else
       --manifest-path "$UI_MANIFEST" \
       --lib \
       --target wasm32-unknown-unknown \
-      --release
+      --release \
+      "${LOCKED_ARGS[@]}"
 fi
 
-METADATA_OUTPUT="$("$CARGO_BIN" metadata --manifest-path "$UI_MANIFEST" --format-version 1 --filter-platform wasm32-unknown-unknown | "$PYTHON_BIN" -c '
-import json, sys
+METADATA_OUTPUT="$("$CARGO_BIN" metadata --manifest-path "$UI_MANIFEST" --format-version 1 --filter-platform wasm32-unknown-unknown "${LOCKED_ARGS[@]}" | "$PYTHON_BIN" -c '
+import json, os, sys
 meta = json.load(sys.stdin)
-print(meta["target_directory"])
+print(meta["target_directory"].replace("\\", "/"))
 rune_pkgs = [p["manifest_path"] for p in meta.get("packages", []) if p.get("name") == "rune"]
-print(rune_pkgs[0] if rune_pkgs else "")
+print(os.path.dirname(rune_pkgs[0].replace("\\", "/")) if rune_pkgs else "")
 ')"
 
 TARGET_DIR="$(printf '%s\n' "$METADATA_OUTPUT" | sed -n '1p' | tr -d '\r')"
-RUNE_MANIFEST="$(printf '%s\n' "$METADATA_OUTPUT" | sed -n '2p' | tr -d '\r')"
+RUNE_PKG_DIR="$(printf '%s\n' "$METADATA_OUTPUT" | sed -n '2p' | tr -d '\r')"
 
 if [ -z "$TARGET_DIR" ]; then
   echo "[build-web-ui] Error: failed to determine target directory from cargo metadata" >&2
@@ -182,8 +195,8 @@ if [ "$OPT" -eq 1 ] && [ "$DEV" -eq 0 ]; then
 fi
 
 # Copy Rune's full Inter faces beside app.js when present in the resolved rune package.
-if [ -n "$RUNE_MANIFEST" ]; then
-  RUNE_WEB_ASSETS="$(dirname "$RUNE_MANIFEST")/assets/web"
+if [ -n "$RUNE_PKG_DIR" ]; then
+  RUNE_WEB_ASSETS="$RUNE_PKG_DIR/assets/web"
   for face in Inter-Regular.ttf Inter-Medium.ttf Inter-SemiBold.ttf; do
     if [ -f "$RUNE_WEB_ASSETS/$face" ]; then
       cp -f "$RUNE_WEB_ASSETS/$face" "$STAGE_DIR/$face"

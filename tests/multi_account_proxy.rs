@@ -1817,36 +1817,42 @@ async fn embedded_ui_serves_gzip_uncompressed_etag_and_allows_custom_ui_dir_over
         .unwrap();
     assert_eq!(weak_304.status(), StatusCode::NOT_MODIFIED);
 
-    // 3. Nested `snippets/` asset served cleanly
+    // 3. Nested `snippets/` asset served cleanly (required for real Rune bundles)
     let snippet_asset = embedded_ui::embedded_assets()
         .iter()
-        .find(|asset| asset.path.starts_with("snippets/"))
-        .expect("expected at least one nested snippets/ asset in embedded bundle");
-    let snippet_res = app
-        .clone()
-        .oneshot(
-            Request::get(format!("/ui/{}", snippet_asset.path))
-                .header("accept-encoding", "gzip")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(snippet_res.status(), StatusCode::OK);
-    assert_eq!(
-        snippet_res
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok()),
-        Some("text/javascript; charset=utf-8")
+        .find(|asset| asset.path.starts_with("snippets/"));
+    #[cfg(feature = "require-embedded-ui")]
+    assert!(
+        snippet_asset.is_some(),
+        "expected at least one nested snippets/ asset in embedded bundle"
     );
-    assert_eq!(
-        snippet_res
-            .headers()
-            .get("x-content-type-options")
-            .and_then(|v| v.to_str().ok()),
-        Some("nosniff")
-    );
+    if let Some(snippet_asset) = snippet_asset {
+        let snippet_res = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/ui/{}", snippet_asset.path))
+                    .header("accept-encoding", "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snippet_res.status(), StatusCode::OK);
+        assert_eq!(
+            snippet_res
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            snippet_res
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
 
     // 4. Path traversal returns 400 and unknown asset returns 404
     let traversal = app

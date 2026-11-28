@@ -37,7 +37,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
         run: cargo test --locked
@@ -78,19 +78,19 @@ jobs:
           tool: wasm-bindgen-cli@0.2.129
 
       - name: Clippy (miserable-ui native)
-        run: cargo clippy --manifest-path crates/miserable-ui/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/miserable-ui/Cargo.toml --all-targets -- -D warnings
 
       - name: Clippy (miserable-ui wasm32)
-        run: cargo clippy --manifest-path crates/miserable-ui/Cargo.toml --lib --target wasm32-unknown-unknown -- -D warnings
+        run: cargo clippy --locked --manifest-path crates/miserable-ui/Cargo.toml --lib --target wasm32-unknown-unknown -- -D warnings
 
       - name: Test (miserable-ui)
         run: cargo test --manifest-path crates/miserable-ui/Cargo.toml --locked
 
       - name: Build Web UI bundle
-        run: ./scripts/build-web-ui.sh --out web-dist
+        run: ./scripts/build-web-ui.sh --out web-dist --locked
 
       - name: Clippy (bundled embedded Web UI)
-        run: cargo clippy --all-targets --features require-embedded-ui -- -D warnings
+        run: cargo clippy --locked --all-targets --features require-embedded-ui -- -D warnings
 
       - name: Test (bundled embedded Web UI)
         run: cargo test --locked --features require-embedded-ui

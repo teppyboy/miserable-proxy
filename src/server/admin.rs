@@ -843,17 +843,17 @@ pub async fn write_pi_config(
 
 /// Resolve the static Web UI directory from `--ui-dir`, `./web-dist`, or `<exe_dir>/web-dist`.
 pub fn resolve_ui_dir(configured: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = configured {
+    if let Some(dir) = configured.filter(|p| !p.as_os_str().is_empty()) {
         return Some(dir.to_path_buf());
     }
     let cwd_dist = PathBuf::from("web-dist");
-    if cwd_dist.is_dir() {
+    if cwd_dist.join("index.html").is_file() {
         return Some(cwd_dist);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             let sibling = exe_dir.join("web-dist");
-            if sibling.is_dir() {
+            if sibling.join("index.html").is_file() {
                 return Some(sibling);
             }
         }
@@ -863,7 +863,7 @@ pub fn resolve_ui_dir(configured: Option<&Path>) -> Option<PathBuf> {
 
 /// Describe which Web UI asset source is currently active.
 pub fn active_ui_mode(configured: Option<&Path>) -> &'static str {
-    if configured.is_some() {
+    if configured.is_some_and(|p| !p.as_os_str().is_empty()) {
         "custom-dir"
     } else if embedded_ui::has_embedded_ui() {
         "embedded"
@@ -906,7 +906,12 @@ async fn serve_ui_relative(
     };
 
     // 1. Explicit `--ui-dir`: serve strictly from disk.
-    if let Some(ui_dir) = state.config.ui_dir.as_deref() {
+    if let Some(ui_dir) = state
+        .config
+        .ui_dir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         return serve_ui_from_disk(state, ui_dir, &rel_path, is_index).await;
     }
 
@@ -976,7 +981,7 @@ fn serve_embedded_asset(headers: &HeaderMap, asset: &'static embedded_ui::Embedd
         if embedded_ui::accepts_gzip(headers) {
             (Body::from(Bytes::from_static(asset.data)), true)
         } else {
-            match embedded_ui::decompress_gzip(asset.data) {
+            match embedded_ui::decompress_gzip_with_capacity(asset.data, asset.raw_len) {
                 Ok(decompressed) => (Body::from(decompressed), false),
                 Err(_) => {
                     return (

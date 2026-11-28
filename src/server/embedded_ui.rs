@@ -135,8 +135,16 @@ pub fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
 
 /// Decompress a gzip-encoded embedded asset into raw bytes.
 pub fn decompress_gzip(compressed: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    decompress_gzip_with_capacity(compressed, 0)
+}
+
+/// Decompress a gzip-encoded embedded asset into a pre-allocated buffer of `capacity_hint` bytes.
+pub fn decompress_gzip_with_capacity(
+    compressed: &[u8],
+    capacity_hint: usize,
+) -> Result<Vec<u8>, std::io::Error> {
     let mut decoder = GzDecoder::new(compressed);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(capacity_hint);
     decoder.read_to_end(&mut out)?;
     Ok(out)
 }
