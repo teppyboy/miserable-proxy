@@ -24,9 +24,60 @@ Licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
   - Replays assistant `reasoning_content` as Mistral `{"type":"thinking",...}` chunks only on models accepting reasoning input.
   - Streams mixed `thinking` + `text` chunks, tool call deltas, usage metrics, `"model_length"` -> `"length"`, and `[DONE]` cleanly into OpenAI SSE format.
   - Emulates Mistral Vibe headers (`User-Agent: mistral-client-python/Mistral-Vibe/3.1.5`, deterministic `x-affinity`), forwards `mistral-correlation-id` and `x-miserable-account-id`, and enforces stream idle timeouts.
-- **Rune Native Desktop & Web Management UI (`crates/miserable-ui`)**
-  - Built with [Rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit`) for both **native GPU desktop** (`miserable-ui`) and **WebAssembly browser UI** (served directly by `miserable-proxy` at `/ui`).
+- **Rune Native Desktop & Bundled Web Management UI (`crates/miserable-ui`)**
+  - Built with [Rune](https://github.com/anomalyco/rune) (`rune` + `rune-kit`) for both **native GPU desktop** (`miserable-ui`) and **WebAssembly browser UI** bundled directly inside the `miserable-proxy` binary.
+  - Serves gzip-compressed WASM/JS/font assets at `/ui/` with `ETag` caching and zero external folder required (automatically embedded when `web-dist/` exists at build time, enforced with `--features require-embedded-ui`, and overridable at runtime with `--ui-dir`).
   - Manage accounts, per-account proxies, browser PKCE sign-in, live `/whoami` connection tests, routing strategy, model catalog refresh, and one-click Pi `models.json` generation/writing.
+
+## Installation
+
+### Prebuilt Binaries (GitHub Releases)
+
+Download prebuilt release archives from [GitHub Releases](https://github.com/teppyboy/miserable-proxy/releases) for:
+
+- **Windows**: `x86_64-pc-windows-msvc` (`.zip`)
+- **Linux**: `x86_64-unknown-linux-gnu` (`.tar.gz`)
+- **macOS**: `aarch64-apple-darwin` and `x86_64-apple-darwin` (`.tar.gz`)
+
+Each archive includes:
+- `miserable-proxy` with the Rune WebAssembly UI already embedded (no external `web-dist/` directory needed)
+- `miserable-ui` native GPU desktop app
+- `LICENSE`, `README.md`, and `.env.example`
+
+Checksums are published in `SHA256SUMS.txt` alongside each release.
+
+### Building from Source (with Bundled Web UI)
+
+Prerequisites for building the WebAssembly UI bundle:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.129 --locked
+```
+
+1. Build the WebAssembly UI into `web-dist/`:
+
+```bash
+# Linux / macOS / Git Bash
+./scripts/build-web-ui.sh --out web-dist
+```
+
+```powershell
+# Windows PowerShell
+.\scripts\build-web-ui.ps1 -OutDir web-dist
+```
+
+2. Build `miserable-proxy` with the Web UI embedded directly into the executable (`web-dist/` is picked up automatically when present at build time; `--features require-embedded-ui` enforces that the bundle is embedded):
+
+```bash
+cargo build --release --features require-embedded-ui
+```
+
+3. Optionally build the native desktop Rune UI binary:
+
+```bash
+cargo build --release --manifest-path crates/miserable-ui/Cargo.toml
+```
 
 ## Quick Start
 
@@ -71,11 +122,35 @@ Exposed endpoints:
 - `GET /v1/models/{id}`
 - `POST /v1/chat/completions` (streaming & non-streaming)
 - `GET/POST/PATCH/DELETE /api/admin/*` (same-origin/Host-guarded Admin Management REST API for the Rune UI; protected by `--proxy-api-key` / `MISERABLE_PROXY_API_KEY` when set)
-- `GET /ui/` (Rune WebAssembly management console, served from `--ui-dir` or `./web-dist`; `/ui` redirects to `/ui/`)
+- `GET /ui/` (Rune WebAssembly management console, served directly from the embedded bundle with gzip compression and `ETag` caching, or overridden with a local directory via `--ui-dir`; `/ui` redirects to `/ui/`)
 
 > **Security note**: Binding to a non-loopback `--host` (e.g. `0.0.0.0`) requires `--proxy-api-key` / `MISERABLE_PROXY_API_KEY` unless `--allow-insecure-remote` is explicitly passed.
 
 ### 4. Launch the Rune Management UI (Native or Web)
+
+**Bundled WebAssembly Web UI (served at `http://127.0.0.1:8787/ui/`):**
+
+Prebuilt release binaries and builds created after running the Web UI build script serve the UI directly from the `miserable-proxy` executable with no extra flags or external folder required—just start `miserable-proxy serve` and open `http://127.0.0.1:8787/ui/`.
+
+To rebuild and bundle locally from source (or override the embedded UI with a local directory via `--ui-dir`):
+
+```bash
+# Linux / macOS / Git Bash
+./scripts/build-web-ui.sh --out web-dist
+cargo build --release --features require-embedded-ui
+./target/release/miserable-proxy serve --host 127.0.0.1 --port 8787
+# Optional local override during UI development:
+# ./target/release/miserable-proxy serve --host 127.0.0.1 --port 8787 --ui-dir web-dist
+```
+
+```powershell
+# Windows PowerShell
+.\scripts\build-web-ui.ps1 -OutDir web-dist
+cargo build --release --features require-embedded-ui
+.\target\release\miserable-proxy.exe serve --host 127.0.0.1 --port 8787
+# Optional local override during UI development:
+# .\target\release\miserable-proxy.exe serve --host 127.0.0.1 --port 8787 --ui-dir web-dist
+```
 
 **Native desktop UI (GPU-rendered via Rune):**
 
@@ -88,15 +163,6 @@ Or launch it through the proxy CLI (automatically forwards `MISERABLE_PROXY_API_
 
 ```bash
 cargo run -- ui --server http://127.0.0.1:8787
-```
-
-**WebAssembly Web UI (served at `http://127.0.0.1:8787/ui/`):**
-
-```powershell
-# Requires `rustup target add wasm32-unknown-unknown` and `wasm-bindgen-cli` 0.2.129
-.\scripts\build-web-ui.ps1 -OutDir web-dist
-cargo run -- serve --host 127.0.0.1 --port 8787 --ui-dir web-dist
-# Open http://127.0.0.1:8787/ui/
 ```
 
 ### 5. Connect Pi Coding Agent
@@ -126,6 +192,10 @@ pi --provider mistral-vibe --model mistral-large-4-0
 # Proxy unit & mock-upstream integration tests (multi-account, dual HTTP proxies, failover, protocol, auth)
 cargo test
 cargo clippy --all-targets -- -D warnings
+
+# Embedded Web UI build & verification (after running scripts/build-web-ui.sh or scripts/build-web-ui.ps1)
+cargo test --features require-embedded-ui
+cargo clippy --all-targets --features require-embedded-ui -- -D warnings
 
 # Rune UI headless unit tests & lint
 cargo test --manifest-path crates/miserable-ui/Cargo.toml

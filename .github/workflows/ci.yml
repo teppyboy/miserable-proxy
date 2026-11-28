@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+  ui-and-bundled-check:
+    name: UI & Bundled Web UI Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux native UI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/miserable-ui -> crates/miserable-ui/target
+
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+
+      - name: Clippy (miserable-ui native)
+        run: cargo clippy --manifest-path crates/miserable-ui/Cargo.toml --all-targets -- -D warnings
+
+      - name: Clippy (miserable-ui wasm32)
+        run: cargo clippy --manifest-path crates/miserable-ui/Cargo.toml --lib --target wasm32-unknown-unknown -- -D warnings
+
+      - name: Test (miserable-ui)
+        run: cargo test --manifest-path crates/miserable-ui/Cargo.toml --locked
+
+      - name: Build Web UI bundle
+        run: ./scripts/build-web-ui.sh --out web-dist
+
+      - name: Clippy (bundled embedded Web UI)
+        run: cargo clippy --all-targets --features require-embedded-ui -- -D warnings
+
+      - name: Test (bundled embedded Web UI)
+        run: cargo test --locked --features require-embedded-ui
