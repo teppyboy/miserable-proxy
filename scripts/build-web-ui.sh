@@ -123,7 +123,7 @@ if [ "$DEV" -eq 1 ]; then
     --manifest-path "$UI_MANIFEST" \
     --lib \
     --target wasm32-unknown-unknown \
-    "${LOCKED_ARGS[@]}"
+    ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"}
 else
   PROFILE="release"
   echo "[build-web-ui] Building miserable-ui ($PROFILE, wasm32-unknown-unknown)..."
@@ -137,10 +137,10 @@ else
       --lib \
       --target wasm32-unknown-unknown \
       --release \
-      "${LOCKED_ARGS[@]}"
+      ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"}
 fi
 
-METADATA_OUTPUT="$("$CARGO_BIN" metadata --manifest-path "$UI_MANIFEST" --format-version 1 --filter-platform wasm32-unknown-unknown "${LOCKED_ARGS[@]}" | "$PYTHON_BIN" -c '
+METADATA_OUTPUT="$("$CARGO_BIN" metadata --manifest-path "$UI_MANIFEST" --format-version 1 --filter-platform wasm32-unknown-unknown ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} | "$PYTHON_BIN" -c '
 import json, os, sys
 meta = json.load(sys.stdin)
 print(meta["target_directory"].replace("\\", "/"))
