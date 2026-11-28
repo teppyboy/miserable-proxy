@@ -1518,3 +1518,355 @@ async fn catalog_refresh_fails_over_to_second_account_when_first_fails() {
     assert_eq!(refreshed["refreshed"], true);
     assert_eq!(refreshed["models"][0]["id"], "mistral-large-4-0");
 }
+
+#[tokio::test]
+async fn embedded_ui_serves_gzip_uncompressed_etag_and_allows_custom_ui_dir_override() {
+    use miserable_proxy::server::{admin::active_ui_mode, embedded_ui};
+
+    let (api_base, console_base, _upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+    let accounts_file = dir.path().join("accounts.json");
+
+    let custom_ui_dir = dir.path().join("custom-web-dist");
+    std::fs::create_dir_all(&custom_ui_dir).unwrap();
+    std::fs::write(
+        custom_ui_dir.join("index.html"),
+        "<!doctype html><html><body>Custom UI Override</body></html>",
+    )
+    .unwrap();
+
+    // Explicit `--ui-dir` always takes precedence over embedded UI or disk fallback.
+    assert_eq!(active_ui_mode(Some(&custom_ui_dir)), "custom-dir");
+    let (override_app, _pool_override) = build_pool_proxy_app(
+        api_base.clone(),
+        console_base.clone(),
+        accounts_file.clone(),
+        None,
+        Some(custom_ui_dir.clone()),
+    )
+    .await;
+
+    let override_res = override_app
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(override_res.status(), StatusCode::OK);
+    assert_eq!(
+        override_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        override_res
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'none'")
+    );
+    let override_html = String::from_utf8(
+        axum::body::to_bytes(override_res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(override_html.contains("Custom UI Override"));
+
+    #[cfg(feature = "require-embedded-ui")]
+    assert!(
+        embedded_ui::has_embedded_ui(),
+        "require-embedded-ui feature must embed the Web UI bundle"
+    );
+
+    if !embedded_ui::has_embedded_ui() {
+        assert_eq!(embedded_ui::embedded_asset_count(), 0);
+        assert_eq!(embedded_ui::embedded_total_compressed_bytes(), 0);
+        assert!(embedded_ui::lookup_embedded_asset("index.html").is_none());
+        return;
+    }
+
+    assert_eq!(active_ui_mode(None), "embedded");
+    assert!(embedded_ui::embedded_asset_count() >= 3);
+    assert!(embedded_ui::embedded_total_compressed_bytes() > 0);
+    assert!(
+        embedded_ui::lookup_embedded_asset("app.d.ts").is_none(),
+        ".d.ts declarations must not be embedded"
+    );
+
+    let (app, _pool) = build_pool_proxy_app(api_base, console_base, accounts_file, None, None).await;
+
+    // 1. Gzip-encoded `GET /ui/` (index.html)
+    let index_gz = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/")
+                .header("accept-encoding", "gzip, deflate, br")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(index_gz.status(), StatusCode::OK);
+    assert_eq!(
+        index_gz
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        index_gz
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        index_gz
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'none'")
+    );
+    let index_etag = index_gz
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("embedded index.html should emit ETag")
+        .to_owned();
+    assert!(index_etag.starts_with("\"sha256-"));
+    let index_is_gzip = index_gz
+        .headers()
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        == Some("gzip");
+    let index_gz_bytes = axum::body::to_bytes(index_gz.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let index_plain = if index_is_gzip {
+        String::from_utf8(embedded_ui::decompress_gzip(&index_gz_bytes).unwrap()).unwrap()
+    } else {
+        String::from_utf8(index_gz_bytes.to_vec()).unwrap()
+    };
+    assert!(
+        index_plain.contains("<html") || index_plain.contains("<!doctype html"),
+        "expected valid HTML from embedded index.html"
+    );
+
+    // 2. Gzip `GET /ui/app_bg.wasm` + uncompressed `\0asm` magic check + `304 If-None-Match`
+    let wasm_gz = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/app_bg.wasm")
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm_gz.status(), StatusCode::OK);
+    assert_eq!(
+        wasm_gz
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/wasm")
+    );
+    assert_eq!(
+        wasm_gz
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(
+        wasm_gz
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert_eq!(
+        wasm_gz
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        wasm_gz
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'none'")
+    );
+    let wasm_etag = wasm_gz
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("embedded app_bg.wasm should emit ETag")
+        .to_owned();
+    let wasm_gz_bytes = axum::body::to_bytes(wasm_gz.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let wasm_decompressed = embedded_ui::decompress_gzip(&wasm_gz_bytes).unwrap();
+    assert!(
+        wasm_decompressed.starts_with(b"\0asm"),
+        "decompressed app_bg.wasm must start with WebAssembly magic header"
+    );
+
+    // Uncompressed request (no Accept-Encoding header) returns raw `\0asm` bytes directly.
+    let wasm_raw = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/app_bg.wasm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm_raw.status(), StatusCode::OK);
+    assert_eq!(
+        wasm_raw
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/wasm")
+    );
+    assert!(wasm_raw.headers().get("content-encoding").is_none());
+    assert_eq!(
+        wasm_raw
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    let wasm_raw_bytes = axum::body::to_bytes(wasm_raw.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(
+        wasm_raw_bytes.starts_with(b"\0asm"),
+        "uncompressed app_bg.wasm must start with WebAssembly magic header"
+    );
+    assert_eq!(wasm_raw_bytes.as_ref(), wasm_decompressed.as_slice());
+
+    // `If-None-Match` returns `304 Not Modified` with empty body and security headers.
+    let wasm_304 = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/app_bg.wasm")
+                .header("if-none-match", &wasm_etag)
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wasm_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        wasm_304
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(wasm_etag.as_str())
+    );
+    assert_eq!(
+        wasm_304
+            .headers()
+            .get("vary")
+            .and_then(|v| v.to_str().ok()),
+        Some("Accept-Encoding")
+    );
+    assert_eq!(
+        wasm_304
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        wasm_304
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("frame-ancestors 'none'")
+    );
+    let body_304 = axum::body::to_bytes(wasm_304.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(body_304.is_empty());
+
+    // Weak ETag `If-None-Match: W/<etag>` also returns `304 Not Modified`.
+    let weak_304 = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/app_bg.wasm")
+                .header("if-none-match", format!("W/{wasm_etag}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(weak_304.status(), StatusCode::NOT_MODIFIED);
+
+    // 3. Nested `snippets/` asset served cleanly
+    let snippet_asset = embedded_ui::embedded_assets()
+        .iter()
+        .find(|asset| asset.path.starts_with("snippets/"))
+        .expect("expected at least one nested snippets/ asset in embedded bundle");
+    let snippet_res = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/ui/{}", snippet_asset.path))
+                .header("accept-encoding", "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snippet_res.status(), StatusCode::OK);
+    assert_eq!(
+        snippet_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        snippet_res
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+
+    // 4. Path traversal returns 400 and unknown asset returns 404
+    let traversal = app
+        .clone()
+        .oneshot(
+            Request::get("/ui/%2e%2e/Cargo.toml")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
+
+    let missing = app
+        .oneshot(
+            Request::get("/ui/nonexistent-asset.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}

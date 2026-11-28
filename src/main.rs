@@ -561,7 +561,7 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
         );
     } else {
         tracing::warn!(
-            "starting proxy with zero enabled Mistral accounts; add accounts via CLI or /ui"
+            "starting proxy with zero enabled Mistral accounts; add accounts via CLI or /ui/"
         );
     }
 
@@ -606,6 +606,8 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
         listen = %addr,
         endpoint = %format!("{listen_url}/v1"),
         ui = %format!("{listen_url}/ui/"),
+        ui_mode = miserable_proxy::server::admin::active_ui_mode(config.ui_dir.as_deref()),
+        embedded_ui_assets = miserable_proxy::server::embedded_ui::embedded_asset_count(),
         upstream = %config.api_base,
         vibe_version = VIBE_VERSION,
         auth_required = config.proxy_api_key.is_some(),
