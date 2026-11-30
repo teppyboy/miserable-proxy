@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "miserable-ui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Native desktop and WebAssembly management console for miserable-proxy built with Rune."
