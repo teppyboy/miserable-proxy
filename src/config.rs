@@ -73,6 +73,8 @@ pub struct ProxyConfig {
     pub retry_max_elapsed: Duration,
     /// Whether to normalize non-9-char `tool_call_id`s to 9 alphanumeric chars.
     pub normalize_tool_call_ids: bool,
+    /// Whether to raise a reasoning request's `max_tokens` to the model's max output tokens.
+    pub min_reasoning_max_tokens: bool,
     /// Optional model override applied when requests omit or match a placeholder model.
     pub default_model: Option<String>,
     /// Extra headers appended to upstream Mistral requests.
@@ -111,6 +113,7 @@ impl fmt::Debug for ProxyConfig {
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry_max_elapsed", &self.retry_max_elapsed)
             .field("normalize_tool_call_ids", &self.normalize_tool_call_ids)
+            .field("min_reasoning_max_tokens", &self.min_reasoning_max_tokens)
             .field("default_model", &self.default_model)
             .field("user_agent", &self.user_agent)
             .field("enable_system_trust_store", &self.enable_system_trust_store)
@@ -206,6 +209,7 @@ impl ProxyConfig {
             stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
             retry_max_elapsed: Duration::from_secs(DEFAULT_RETRY_MAX_ELAPSED_SECS),
             normalize_tool_call_ids: true,
+            min_reasoning_max_tokens: true,
             default_model: None,
             extra_headers,
             user_agent: mistral_vibe_user_agent(),

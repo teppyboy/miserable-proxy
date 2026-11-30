@@ -420,13 +420,13 @@ async fn health_and_models_and_bearer_auth_work() {
     let (upstream_url, _) = start_mock_upstream().await;
     let app = build_test_proxy(upstream_url, Some("secret-proxy-token".to_owned())).await;
 
-    // /health does not require auth
+    // /health does not require auth, but this test pool has no usable accounts.
     let res = app
         .clone()
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // /v1/models without auth fails with 401
     let res = app
@@ -562,7 +562,8 @@ async fn streaming_mixed_thinking_and_text_and_strict_sanitization_work() {
     );
     assert_eq!(payload["model"], "mistral-large-4-0");
     assert_eq!(payload["reasoning_effort"], "low");
-    assert_eq!(payload["max_tokens"], 256);
+    // Reasoning requests raise a small client budget to the model's max output tokens.
+    assert_eq!(payload["max_tokens"], 65536);
     assert_eq!(payload["random_seed"], 42);
     assert_eq!(payload["messages"][0]["role"], "system");
 }

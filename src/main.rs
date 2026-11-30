@@ -132,6 +132,17 @@ struct ServeArgs {
     #[arg(long)]
     no_normalize_tool_ids: bool,
 
+    /// Raise a reasoning request's `max_tokens` to the model's maximum output tokens when the
+    /// client asked for less. Pass `false` (or set the env var to `0`) to disable.
+    #[arg(
+        long,
+        env = "MISERABLE_PROXY_MIN_REASONING_MAX_TOKENS",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    min_reasoning_max_tokens: bool,
+
     /// HTTP request timeout in seconds.
     #[arg(long)]
     timeout_secs: Option<u64>,
@@ -157,6 +168,7 @@ impl stdfmt::Debug for ServeArgs {
             .field("allow_insecure_remote", &self.allow_insecure_remote)
             .field("default_model", &self.default_model)
             .field("no_normalize_tool_ids", &self.no_normalize_tool_ids)
+            .field("min_reasoning_max_tokens", &self.min_reasoning_max_tokens)
             .field("timeout_secs", &self.timeout_secs)
             .field(
                 "no_startup_catalog_refresh",
@@ -512,6 +524,7 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
     if args.no_normalize_tool_ids {
         config.normalize_tool_call_ids = false;
     }
+    config.min_reasoning_max_tokens = args.min_reasoning_max_tokens;
     if let Some(secs) = args.timeout_secs {
         config.timeout = Duration::from_secs(secs);
     }
@@ -814,14 +827,19 @@ async fn cmd_accounts(config: ProxyConfig, args: AccountsArgs) -> Result<()> {
                 return Ok(());
             }
             println!(
-                "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<10}",
+                "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<18} REASON",
                 "ID", "LABEL", "KIND", "KEY PREVIEW", "PROXY", "PRIORITY", "ENABLED", "HEALTH"
             );
-            println!("{}", "-".repeat(120));
+            println!("{}", "-".repeat(150));
             for acc in summaries {
                 let proxy = acc.proxy_url_display.as_deref().unwrap_or("-");
+                let reason = acc
+                    .permanent_failure_reason
+                    .as_deref()
+                    .or(acc.last_error.as_deref())
+                    .unwrap_or("-");
                 println!(
-                    "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<10}",
+                    "{:<14} {:<20} {:<12} {:<13} {:<28} {:<8} {:<8} {:<18} {}",
                     acc.id,
                     truncate_col(&acc.label, 20),
                     acc.kind,
@@ -830,6 +848,7 @@ async fn cmd_accounts(config: ProxyConfig, args: AccountsArgs) -> Result<()> {
                     acc.priority,
                     if acc.enabled { "yes" } else { "no" },
                     acc.health,
+                    truncate_col(reason, 60),
                 );
             }
         }
@@ -1133,6 +1152,27 @@ mod tests {
         assert!(dbg_ui.contains("[REDACTED]"));
     }
 
+    #[test]
+    fn min_reasoning_max_tokens_flag_defaults_on_and_accepts_false() {
+        let default_cli = Cli::try_parse_from(["miserable-proxy", "serve"]).expect("parse serve");
+        let Command::Serve(args) = default_cli.command else {
+            panic!("expected serve");
+        };
+        assert!(args.min_reasoning_max_tokens);
+
+        let off_cli = Cli::try_parse_from([
+            "miserable-proxy",
+            "serve",
+            "--min-reasoning-max-tokens",
+            "false",
+        ])
+        .expect("parse serve with disabled flag");
+        let Command::Serve(args) = off_cli.command else {
+            panic!("expected serve");
+        };
+        assert!(!args.min_reasoning_max_tokens);
+    }
+
     #[tokio::test]
     async fn cmd_serve_rejects_non_loopback_without_auth_or_override() {
         let mut cfg = ProxyConfig::load_default();
@@ -1144,6 +1184,7 @@ mod tests {
             allow_insecure_remote: false,
             default_model: None,
             no_normalize_tool_ids: false,
+            min_reasoning_max_tokens: true,
             timeout_secs: None,
             no_startup_catalog_refresh: true,
             ui_dir: None,

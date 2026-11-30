@@ -59,18 +59,38 @@ jobs:
             os: windows-latest
             archive: zip
             exe: ".exe"
+            native_ui: true
+            cross: false
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
             exe: ""
+            native_ui: true
+            cross: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            exe: ""
+            native_ui: false
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            exe: ""
+            native_ui: false
+            cross: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             exe: ""
+            native_ui: true
+            cross: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             exe: ""
+            native_ui: true
+            cross: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -82,7 +102,7 @@ jobs:
           path: web-dist
 
       - name: Install Linux native UI build dependencies
-        if: runner.os == 'Linux'
+        if: ${{ runner.os == 'Linux' && matrix.native_ui }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -105,10 +125,26 @@ jobs:
             . -> target
             crates/miserable-ui -> crates/miserable-ui/target
 
+      - name: Install cross
+        if: ${{ matrix.cross }}
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
       - name: Build miserable-proxy (with embedded Web UI)
-        run: cargo build --release --locked --target ${{ matrix.target }} --features require-embedded-ui
+        if: ${{ !matrix.cross }}
+        run: >-
+          cargo build --release --locked --target ${{ matrix.target }}
+          --features require-embedded-ui
+
+      - name: Build miserable-proxy (static musl, with embedded Web UI)
+        if: ${{ matrix.cross }}
+        run: >-
+          cross build --release --locked --target ${{ matrix.target }}
+          --features require-embedded-ui
 
       - name: Build miserable-ui (native desktop)
+        if: ${{ matrix.native_ui }}
         run: cargo build --release --locked --target ${{ matrix.target }} --manifest-path crates/miserable-ui/Cargo.toml
 
       - name: Package release archive (Windows)
@@ -118,13 +154,16 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
+          NATIVE_UI: ${{ matrix.native_ui }}
         run: |
           $SafeTag = $env:RELEASE_TAG -replace '[^A-Za-z0-9._+-]', '-'
           $PkgName = "miserable-proxy-$SafeTag-$($env:TARGET)"
           $StageDir = Join-Path "dist" $PkgName
           New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
           Copy-Item -Force "target/$($env:TARGET)/release/miserable-proxy$($env:EXE)" $StageDir
-          Copy-Item -Force "crates/miserable-ui/target/$($env:TARGET)/release/miserable-ui$($env:EXE)" $StageDir
+          if ($env:NATIVE_UI -eq 'true') {
+            Copy-Item -Force "crates/miserable-ui/target/$($env:TARGET)/release/miserable-ui$($env:EXE)" $StageDir
+          }
           Copy-Item -Force "LICENSE", "README.md", ".env.example" $StageDir
           Compress-Archive -Path $StageDir -DestinationPath "dist/$PkgName.zip" -Force
 
@@ -135,13 +174,16 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
           EXE: ${{ matrix.exe }}
+          NATIVE_UI: ${{ matrix.native_ui }}
         run: |
           SAFE_TAG="$(printf '%s' "$RELEASE_TAG" | sed -E 's/[^A-Za-z0-9._+-]/-/g')"
           PKG_NAME="miserable-proxy-${SAFE_TAG}-${TARGET}"
           STAGE_DIR="dist/${PKG_NAME}"
           mkdir -p "$STAGE_DIR"
           cp "target/${TARGET}/release/miserable-proxy${EXE}" "$STAGE_DIR/"
-          cp "crates/miserable-ui/target/${TARGET}/release/miserable-ui${EXE}" "$STAGE_DIR/"
+          if [ "${NATIVE_UI}" = "true" ]; then
+            cp "crates/miserable-ui/target/${TARGET}/release/miserable-ui${EXE}" "$STAGE_DIR/"
+          fi
           cp LICENSE README.md .env.example "$STAGE_DIR/"
           tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "$PKG_NAME"
 
@@ -180,3 +222,54 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  publish-container:
+    name: Publish container image (ghcr.io)
+    needs: build-web-ui
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download web-dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web-dist
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/teppyboy/miserable-proxy
+          tags: |
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

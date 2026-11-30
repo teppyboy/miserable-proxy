@@ -52,6 +52,7 @@ pub struct AccountSummary {
     pub email: Option<String>,
     pub health: String,
     pub cooldown_remaining_secs: u64,
+    pub permanent_failure_reason: Option<String>,
     pub last_error: Option<String>,
     pub last_status_code: Option<u16>,
     pub last_latency_ms: Option<u64>,

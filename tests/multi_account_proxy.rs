@@ -799,7 +799,7 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
         .oneshot(Request::get("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(health_res.status(), StatusCode::OK);
+    assert_eq!(health_res.status(), StatusCode::SERVICE_UNAVAILABLE);
     let health_json: Value = serde_json::from_slice(
         &axum::body::to_bytes(health_res.into_body(), usize::MAX)
             .await
@@ -808,6 +808,7 @@ async fn admin_rest_api_auth_crud_test_settings_pi_config_and_ui_serving() {
     .unwrap();
     assert_eq!(health_json["auth_required"], true);
     assert_eq!(health_json["accounts_enabled"], 0);
+    assert_eq!(health_json["accounts_usable"], 0);
 
     let auth_status_res = app
         .clone()
@@ -1270,7 +1271,7 @@ async fn admin_api_enforces_origin_and_host_guards_and_scopes_cors_to_openai_rou
         )
         .await
         .unwrap();
-    assert_eq!(health_cors.status(), StatusCode::OK);
+    assert_eq!(health_cors.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         health_cors
             .headers()
@@ -1875,4 +1876,71 @@ async fn embedded_ui_serves_gzip_uncompressed_etag_and_allows_custom_ui_dir_over
         .await
         .unwrap();
     assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn health_returns_503_when_no_account_is_usable() {
+    let (api_base, console_base, _upstream_state) = spawn_mock_mistral().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, pool) = build_pool_proxy_app(
+        api_base,
+        console_base,
+        dir.path().join("accounts.json"),
+        None,
+        None,
+    )
+    .await;
+
+    // Empty pool: nothing is usable.
+    let res = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // One enabled account makes the service usable.
+    let account = pool
+        .add_account(NewAccountInput {
+            label: "Rotated".to_owned(),
+            api_key: "sk-health-check-1111111111".to_owned(),
+            proxy_url: None,
+            api_base: None,
+            console_base_url: None,
+            priority: Some(10),
+            weight: Some(1),
+            enabled: Some(true),
+            plan: None,
+            workspace_name: None,
+            email: None,
+        })
+        .unwrap();
+    let res = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["accounts_enabled"], 1);
+    assert_eq!(body["accounts_usable"], 1);
+
+    // A rotated key is a permanent failure, so the service becomes unhealthy again.
+    pool.record_failure(
+        &account.id,
+        Some(401),
+        None,
+        true,
+        "Your API key was rotated on 2026-11-27.".to_owned(),
+    );
+    let res = app
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

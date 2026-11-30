@@ -97,19 +97,33 @@ struct HealthResponse<'a> {
     upstream: String,
     auth_required: bool,
     accounts_enabled: usize,
+    accounts_usable: usize,
 }
 
 /// `GET /health`
+///
+/// Returns `503 Service Unavailable` when no account is usable, so container healthchecks
+/// surface permanently failed (rotated/expired/revoked) or missing accounts.
 pub async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(HealthResponse {
-        status: "ok",
-        service: "miserable-proxy",
-        version: env!("CARGO_PKG_VERSION"),
-        vibe_version: VIBE_VERSION,
-        upstream: state.config.api_base.clone(),
-        auth_required: state.config.proxy_api_key.is_some(),
-        accounts_enabled: state.accounts.enabled_count(),
-    })
+    let stats = state.accounts.stats();
+    let (status, label) = if stats.accounts_usable > 0 {
+        (StatusCode::OK, "ok")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    (
+        status,
+        Json(HealthResponse {
+            status: label,
+            service: "miserable-proxy",
+            version: env!("CARGO_PKG_VERSION"),
+            vibe_version: VIBE_VERSION,
+            upstream: state.config.api_base.clone(),
+            auth_required: state.config.proxy_api_key.is_some(),
+            accounts_enabled: stats.accounts_enabled,
+            accounts_usable: stats.accounts_usable,
+        }),
+    )
 }
 
 /// Refresh the dynamic model catalog by iterating through candidate pool accounts + their
@@ -303,6 +317,7 @@ pub async fn chat_completions(
         canonical_model,
         client_affinity,
         runtime.normalize_tool_call_ids,
+        state.config.min_reasoning_max_tokens,
     )?;
 
     tracing::debug!(

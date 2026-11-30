@@ -18,6 +18,8 @@ Model discovery merges Mistral Vibe's `/v1/model-catalog?surface=vibe-code` (ADR
 
 Incoming OpenAI Chat Completions requests are translated for Mistral's API before forwarding. The proxy strips fields Mistral rejects (`store`, `stream_options`, `prompt_cache_key`, `service_tier`, and tool `strict`), maps `max_completion_tokens` to `max_tokens`, `developer` to `system`, and `seed` to `random_seed`, omits `top_p` when `temperature` is `0`, caps requests at 8 images, fills in missing tool message names, and bijectively normalizes non-9-character `tool_call_id` values. Assistant `reasoning_content` is replayed as Mistral `thinking` chunks only on models that accept reasoning input.
 
+Mistral counts reasoning tokens against `max_tokens`, so a small client budget can be spent entirely on thinking and end as `finish_reason: "length"`. For reasoning requests the proxy raises `max_tokens` to the model's `max_output_tokens` when the client asked for less (never lowering it) and leaves non-reasoning requests alone; disable this with `--min-reasoning-max-tokens false` or `MISERABLE_PROXY_MIN_REASONING_MAX_TOKENS=0`.
+
 Streaming responses translate mixed `thinking` and `text` chunks, tool call deltas, usage statistics, `"model_length"` finish reasons (mapped to `"length"`), and `[DONE]` into OpenAI SSE frames. Upstream requests send Mistral Vibe's `User-Agent` (`mistral-client-python/Mistral-Vibe/3.1.5`) and deterministic `x-affinity` headers, forward `mistral-correlation-id` and `x-miserable-account-id`, and enforce stream idle timeouts.
 
 ### Multi-account pool and per-account proxies
@@ -25,6 +27,8 @@ Streaming responses translate mixed `thinking` and `text` chunks, tool call delt
 Accounts are stored in `$MISERABLE_PROXY_HOME/accounts.json` (or `$VIBE_HOME/miserable-proxy/accounts.json`), written atomically with `0600` permissions on Unix. Each account can define its own `http://`, `https://`, `socks5://`, or `socks5h://` proxy URL and optional tenant `api_base`. API keys and proxy passwords are masked or redacted in logs, CLI tables, and Admin API responses.
 
 Traffic can be routed with `round_robin`, `priority_failover`, or `least_used`, or pinned per request via the `x-miserable-account` header. On HTTP `401`, `403`, `429`, `5xx`, or transport failures, the pool applies `Retry-After`-aware cooldowns and fails over to the next healthy account while tracking per-account requests, tokens, and latency.
+
+A `401` whose body says the key was rotated, expired, or revoked marks the account as permanently failed instead of cooling it down: selection skips it, the reason appears in `accounts list`, the Admin API, and the UI, and the account returns only after an admin updates the key or re-enables it.
 
 ### Management UI
 
@@ -39,11 +43,47 @@ Download release archives from [GitHub Releases](https://github.com/teppyboy/mis
 | OS | Target | Archive |
 | --- | --- | --- |
 | Windows | `x86_64-pc-windows-msvc` | `.zip` |
-| Linux | `x86_64-unknown-linux-gnu` | `.tar.gz` |
+| Linux (static, amd64) | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| Linux (static, arm64) | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| Linux (glibc) | `x86_64-unknown-linux-gnu` | `.tar.gz` |
 | macOS (Apple Silicon) | `aarch64-apple-darwin` | `.tar.gz` |
 | macOS (Intel) | `x86_64-apple-darwin` | `.tar.gz` |
 
-Each archive includes `miserable-proxy` (with the WebAssembly UI already embedded), `miserable-ui`, `LICENSE`, `README.md`, and `.env.example`. SHA-256 checksums are published in `SHA256SUMS.txt` alongside each release.
+The musl builds are fully static and run on any Linux distribution; the `gnu` archive needs glibc >= 2.39. Each archive contains `miserable-proxy` with the WebAssembly UI embedded, `LICENSE`, `README.md`, and `.env.example`; desktop targets also ship `miserable-ui`. SHA-256 checksums are published in `SHA256SUMS.txt`.
+
+### Container image
+
+Release tags publish a multi-arch image (`linux/amd64`, `linux/arm64`) to GitHub Container Registry:
+
+```bash
+docker run -d --name miserable-proxy \
+  -p 8787:8787 \
+  -e MISERABLE_PROXY_API_KEY=local-proxy-token \
+  -e MISTRAL_VIBE_API_KEY=your-mistral-vibe-key \
+  -v miserable-proxy-data:/data \
+  ghcr.io/teppyboy/miserable-proxy:latest
+```
+
+The image runs as uid `10001`, listens on `8787`, keeps `accounts.json` under `/data`, and healthchecks `/health`. Since it binds `0.0.0.0`, `MISERABLE_PROXY_API_KEY` is required; an unauthenticated non-loopback bind is refused. `/health` returns `503` while no account is usable, so seed one with `MISTRAL_VIBE_API_KEY` (or `MISTRAL_VIBE_API_KEYS`) or add it from the CLI or `/ui/`. Build locally with `docker build -t miserable-proxy .`; the build compiles the Web UI when `web-dist/` is missing.
+
+Or with Compose:
+
+```yaml
+services:
+  miserable-proxy:
+    image: ghcr.io/teppyboy/miserable-proxy:latest
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      MISERABLE_PROXY_API_KEY: local-proxy-token
+      MISTRAL_VIBE_API_KEY: your-mistral-vibe-key
+    volumes:
+      - miserable-proxy-data:/data
+    restart: unless-stopped
+
+volumes:
+  miserable-proxy-data:
+```
 
 ### Building from source
 
@@ -165,7 +205,7 @@ To pin a single chat completion request to a specific account, send its ID in th
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /health` | Service status, version, upstream URL, and enabled account count |
+| `GET /health` | Service status, version, upstream URL, and usable account count; returns `503` when no account is usable |
 | `GET /v1/models` | OpenAI model list with context, vision, and reasoning metadata |
 | `GET /v1/models/{id}` | Single model metadata lookup |
 | `POST /v1/chat/completions` | Streaming and non-streaming OpenAI Chat Completions proxy |
@@ -186,6 +226,7 @@ Binding `--host` to a non-loopback address such as `0.0.0.0` is refused unless y
 | `MISERABLE_PROXY_HOST` | `127.0.0.1` | Bind host for `serve` |
 | `MISERABLE_PROXY_PORT` | `8787` | Bind port for `serve` |
 | `MISERABLE_PROXY_API_KEY` | unset | Bearer token required on OpenAI and Admin API routes |
+| `MISERABLE_PROXY_MIN_REASONING_MAX_TOKENS` | `true` | Raise reasoning requests' `max_tokens` to the model's max output tokens; `0`/`false` disables |
 | `MISERABLE_PROXY_UPSTREAM` | `https://api.mistral.ai/v1` | Upstream Mistral API base URL |
 | `MISERABLE_PROXY_CONSOLE_URL` | `https://console.mistral.ai` | Mistral Console base URL for sign-in and `/whoami` |
 | `MISERABLE_PROXY_UI_DIR` | unset | Disk directory override for `/ui/` static assets |

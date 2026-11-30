@@ -1,0 +1,10 @@
+target/
+crates/miserable-ui/target/
+.git
+.github
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db

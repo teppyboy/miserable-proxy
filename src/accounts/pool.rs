@@ -46,6 +46,8 @@ pub struct AccountMetrics {
     pub last_error: Option<String>,
     pub cooldown_until: Option<Instant>,
     pub auth_failed: bool,
+    /// Set when upstream reported a key that can never recover (rotated/expired/revoked).
+    pub permanent_failure_reason: Option<String>,
     pub consecutive_errors: u32,
 }
 
@@ -79,7 +81,11 @@ impl AccountMetrics {
             return "disabled";
         }
         if self.auth_failed {
-            return "auth_error";
+            return if self.permanent_failure_reason.is_some() {
+                "permanent_failure"
+            } else {
+                "auth_error"
+            };
         }
         if self.is_in_cooldown() {
             return "cooldown";
@@ -96,7 +102,10 @@ impl AccountMetrics {
 
     /// Whether this account is eligible to receive normal traffic (enabled and not degraded).
     pub fn is_available(&self, enabled: bool) -> bool {
-        enabled && !self.auth_failed && !self.is_in_cooldown()
+        enabled
+            && !self.auth_failed
+            && self.permanent_failure_reason.is_none()
+            && !self.is_in_cooldown()
     }
 }
 
@@ -121,6 +130,8 @@ pub struct AccountSummary {
     pub email: Option<String>,
     pub health: String,
     pub cooldown_remaining_secs: u64,
+    /// Reason the account was permanently disabled (rotated/expired/revoked API key).
+    pub permanent_failure_reason: Option<String>,
     pub last_error: Option<String>,
     pub last_status_code: Option<u16>,
     pub last_latency_ms: Option<u64>,
@@ -138,6 +149,8 @@ pub struct PoolStats {
     pub accounts_total: usize,
     pub accounts_enabled: usize,
     pub accounts_healthy: usize,
+    /// Enabled accounts that are not permanently failed (rotated/expired/revoked keys).
+    pub accounts_usable: usize,
     pub total_requests: u64,
     pub total_errors: u64,
     pub total_prompt_tokens: u64,
@@ -392,6 +405,9 @@ impl AccountPool {
                 if entry.metrics.is_available(true) {
                     stats.accounts_healthy += 1;
                 }
+                if entry.metrics.permanent_failure_reason.is_none() {
+                    stats.accounts_usable += 1;
+                }
             }
             stats.total_requests = stats
                 .total_requests
@@ -538,6 +554,7 @@ impl AccountPool {
                     api_key: trimmed.to_owned(),
                 };
                 entry.metrics.auth_failed = false;
+                entry.metrics.permanent_failure_reason = None;
                 entry.metrics.cooldown_until = None;
                 entry.metrics.last_error = None;
                 if !entry.record.is_persisted() {
@@ -574,10 +591,17 @@ impl AccountPool {
             }
             if let Some(enabled) = patch.enabled {
                 entry.record.enabled = enabled;
+                if enabled {
+                    // Re-enabling is an admin override for a permanently failed key.
+                    entry.metrics.auth_failed = false;
+                    entry.metrics.permanent_failure_reason = None;
+                    entry.metrics.cooldown_until = None;
+                }
             }
             if patch.clear_cooldown == Some(true) {
                 entry.metrics.cooldown_until = None;
                 entry.metrics.auth_failed = false;
+                entry.metrics.permanent_failure_reason = None;
                 entry.metrics.consecutive_errors = 0;
                 entry.metrics.last_error = None;
             }
@@ -723,6 +747,11 @@ impl AccountPool {
         let mut expired_auth_failed: Vec<&AccountEntry> = Vec::new();
 
         for entry in enabled {
+            // Rotated/expired/revoked keys never recover, so they are skipped entirely rather
+            // than retried through cooldown or last-resort fallback.
+            if entry.metrics.permanent_failure_reason.is_some() {
+                continue;
+            }
             if entry.metrics.auth_failed {
                 if entry.metrics.cooldown_until.is_none_or(|until| now >= until) {
                     expired_auth_failed.push(entry);
@@ -807,6 +836,18 @@ impl AccountPool {
                 .collect());
         }
 
+        if guard
+            .entries
+            .iter()
+            .any(|e| e.record.enabled && e.metrics.permanent_failure_reason.is_some())
+        {
+            return Err(ProxyError::AuthFailed(
+                "All enabled Mistral accounts failed permanently (rotated/expired/revoked API keys). \
+                 Update the account API key or re-enable the account."
+                    .to_owned(),
+            ));
+        }
+
         Err(ProxyError::AuthFailed(
             "All enabled Mistral accounts have authentication errors. Update account API keys or clear cooldowns."
                 .to_owned(),
@@ -865,6 +906,7 @@ impl AccountPool {
             entry.metrics.last_error = None;
             entry.metrics.cooldown_until = None;
             entry.metrics.auth_failed = false;
+            entry.metrics.permanent_failure_reason = None;
             entry.metrics.consecutive_errors = 0;
         }
     }
@@ -898,10 +940,16 @@ impl AccountPool {
     ) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.entries.iter_mut().find(|e| e.record.id == account_id) {
+            let permanent =
+                is_auth_error && status_code == Some(401) && is_permanent_key_failure(&message);
+
             entry.metrics.requests_err = entry.metrics.requests_err.saturating_add(1);
             entry.metrics.consecutive_errors = entry.metrics.consecutive_errors.saturating_add(1);
             entry.metrics.last_status_code = status_code;
             entry.metrics.last_error = Some(message);
+            if permanent {
+                entry.metrics.permanent_failure_reason = entry.metrics.last_error.clone();
+            }
 
             let cooldown = if is_auth_error || status_code == Some(401) {
                 entry.metrics.auth_failed = true;
@@ -931,6 +979,7 @@ impl AccountPool {
             .ok_or_else(|| ProxyError::NotFound(format!("Account `{account_id}` not found")))?;
         entry.metrics.cooldown_until = None;
         entry.metrics.auth_failed = false;
+        entry.metrics.permanent_failure_reason = None;
         entry.metrics.consecutive_errors = 0;
         entry.metrics.last_error = None;
         Ok(())
@@ -1238,6 +1287,7 @@ fn entry_to_summary(entry: &AccountEntry) -> AccountSummary {
         email: r.email.clone(),
         health: m.health_status(r.enabled).to_owned(),
         cooldown_remaining_secs: m.cooldown_remaining_secs(),
+        permanent_failure_reason: m.permanent_failure_reason.clone(),
         last_error: m.last_error.clone(),
         last_status_code: m.last_status_code,
         last_latency_ms: m.last_latency_ms,
@@ -1247,6 +1297,16 @@ fn entry_to_summary(entry: &AccountEntry) -> AccountSummary {
         completion_tokens: m.completion_tokens,
         created_at: r.created_at.clone(),
     }
+}
+
+/// Whether an upstream 401 body says the API key was rotated, expired, or revoked.
+///
+/// Those keys can never recover, so the account is permanently failed instead of retried.
+pub fn is_permanent_key_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let mentions_key = lower.contains("key") || lower.contains("token");
+    mentions_key
+        && (lower.contains("rotated") || lower.contains("expired") || lower.contains("revoked"))
 }
 
 fn build_persisted_store_snapshot(inner: &PoolInner) -> AccountStoreFile {
@@ -1665,5 +1725,85 @@ mod tests {
         let recovered = pool.get_summary(&a.id).expect("recovered");
         assert_eq!(recovered.health, "healthy");
         assert_eq!(recovered.cooldown_remaining_secs, 0);
+    }
+
+    #[test]
+    fn rotated_key_permanently_fails_account_and_failover_skips_it() {
+        let (_dir, pool) = test_pool_with_temp_store();
+        pool.set_routing_strategy(RoutingStrategy::PriorityFailover)
+            .expect("set");
+        let a = pool
+            .add_account(make_input("A", "sk-aaa-1111111111", 10, 1))
+            .expect("add a");
+        let b = pool
+            .add_account(make_input("B", "sk-bbb-2222222222", 20, 1))
+            .expect("add b");
+
+        let rotated = "Your API key was rotated on 2026-11-27.";
+        pool.record_failure(&a.id, Some(401), None, true, rotated.to_owned());
+
+        let summary = pool.get_summary(&a.id).expect("a summary");
+        assert_eq!(summary.health, "permanent_failure");
+        assert_eq!(summary.permanent_failure_reason.as_deref(), Some(rotated));
+        assert_eq!(pool.stats().accounts_usable, 1);
+
+        // Failover skips the higher-priority permanently failed account.
+        let candidates = pool.select_candidates(None).expect("candidates");
+        assert_eq!(
+            candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![b.id.as_str()]
+        );
+
+        // It is not offered as a last-resort fallback either.
+        pool.record_failure(
+            &b.id,
+            Some(429),
+            Some(Duration::from_secs(60)),
+            false,
+            "rate limited".to_owned(),
+        );
+        let fallback = pool.select_candidates(None).expect("fallback");
+        assert_eq!(
+            fallback.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec![b.id.as_str()]
+        );
+
+        // Updating the key clears the permanent failure.
+        pool.update_account(
+            &a.id,
+            UpdateAccountInput {
+                api_key: Some("sk-aaa-rotated-replacement".to_owned()),
+                ..UpdateAccountInput::default()
+            },
+        )
+        .expect("update key");
+        let restored = pool.get_summary(&a.id).expect("a restored");
+        assert_eq!(restored.health, "untested");
+        assert!(restored.permanent_failure_reason.is_none());
+        let candidates = pool.select_candidates(None).expect("restored candidates");
+        assert!(candidates.iter().any(|c| c.id == a.id));
+    }
+
+    #[test]
+    fn generic_401_still_uses_cooldown_instead_of_permanent_failure() {
+        let (_dir, pool) = test_pool_with_temp_store();
+        let a = pool
+            .add_account(make_input("A", "sk-aaa-1111111111", 10, 1))
+            .expect("add");
+
+        pool.record_failure(&a.id, Some(401), None, true, "invalid api key".to_owned());
+        let summary = pool.get_summary(&a.id).expect("summary");
+        assert_eq!(summary.health, "auth_error");
+        assert!(summary.permanent_failure_reason.is_none());
+        assert!(summary.cooldown_remaining_secs > 0);
+
+        // Expired cooldown brings the account back as last-resort fallback (legacy behavior).
+        {
+            let mut guard = pool.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.entries[0].metrics.cooldown_until =
+                Instant::now().checked_sub(Duration::from_secs(1));
+        }
+        let fallback = pool.select_candidates(None).expect("fallback");
+        assert_eq!(fallback[0].id, a.id);
     }
 }

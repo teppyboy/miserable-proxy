@@ -339,11 +339,16 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
         .child(top_line)
         .child(meta_line);
 
-    if is_degraded || acc.last_error.is_some() {
-        let detail = match (active_cooldown, &acc.last_error) {
+    let error_text = acc
+        .permanent_failure_reason
+        .as_deref()
+        .or(acc.last_error.as_deref());
+
+    if is_degraded || error_text.is_some() {
+        let detail = match (active_cooldown, error_text) {
             (Some(secs), Some(err)) => format!("Cooldown {secs}s · {err}"),
             (Some(secs), None) => format!("Cooldown {secs}s"),
-            (None, Some(err)) => err.clone(),
+            (None, Some(err)) => err.to_owned(),
             (None, None) => format!("Status: {}", acc.health),
         };
         let (strip_bg, strip_fg) = if active_cooldown.is_some() {
@@ -414,6 +419,7 @@ fn build_account_row(acc: &AccountSummary, testing: bool, t: &ConsoleTheme) -> E
 
     let needs_reset = acc.cooldown_remaining_secs > 0
         || acc.health.eq_ignore_ascii_case("auth_error")
+        || acc.health.eq_ignore_ascii_case("permanent_failure")
         || acc.health.eq_ignore_ascii_case("cooldown");
 
     let mut controls = row()

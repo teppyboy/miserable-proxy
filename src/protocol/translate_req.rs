@@ -99,12 +99,17 @@ pub struct TranslatedRequest {
 }
 
 /// Translate an incoming OpenAI Chat Completions request into a strict Mistral Chat Completions JSON body.
+///
+/// When `min_reasoning_max_tokens` is set and the request enables reasoning, the client
+/// `max_tokens` is raised to the model's `max_output_tokens` so Mistral's reasoning tokens do not
+/// consume the whole budget. A client value is never lowered.
 pub fn translate_request(
     req: &OpenAiChatRequest,
     model_info: Option<&ModelInfo>,
     canonical_model: String,
     client_affinity: Option<&str>,
     normalize_tool_call_ids: bool,
+    min_reasoning_max_tokens: bool,
 ) -> Result<TranslatedRequest, ProxyError> {
     if req.messages.is_empty() {
         return Err(ProxyError::InvalidRequest(
@@ -157,7 +162,25 @@ pub fn translate_request(
             body.insert("top_p".to_owned(), json!(top_p));
         }
     }
-    if let Some(max_tokens) = req.max_tokens.or(req.max_completion_tokens) {
+    let mut max_tokens = req.max_tokens.or(req.max_completion_tokens);
+    if min_reasoning_max_tokens
+        && sent_effort
+            .as_deref()
+            .is_some_and(|e| !e.eq_ignore_ascii_case("none"))
+    {
+        if let (Some(requested), Some(info)) = (max_tokens, model_info) {
+            if requested < info.max_output_tokens {
+                tracing::debug!(
+                    model = %info.id,
+                    requested,
+                    raised = info.max_output_tokens,
+                    "raising max_tokens so reasoning tokens do not exhaust the client budget"
+                );
+                max_tokens = Some(info.max_output_tokens);
+            }
+        }
+    }
+    if let Some(max_tokens) = max_tokens {
         body.insert("max_tokens".to_owned(), json!(max_tokens));
     }
     if let Some(effort) = sent_effort {
@@ -587,6 +610,7 @@ mod tests {
             "mistral-large-4-0".to_owned(),
             None,
             true,
+            false,
         )
         .expect("translate");
 
@@ -641,8 +665,15 @@ mod tests {
 
         // Reasoning model replays thinking chunk
         let large = find_known_model("mistral-large-4-0");
-        let t1 = translate_request(&req, large.as_ref(), "mistral-large-4-0".into(), None, true)
-            .expect("translate");
+        let t1 = translate_request(
+            &req,
+            large.as_ref(),
+            "mistral-large-4-0".into(),
+            None,
+            true,
+            false,
+        )
+        .expect("translate");
         let assistant_content = &t1.payload["messages"][1]["content"];
         assert_eq!(
             assistant_content,
@@ -660,6 +691,7 @@ mod tests {
             "mistral-large-2512".into(),
             None,
             true,
+            false,
         )
         .expect("translate");
         assert_eq!(t2.payload["messages"][1]["content"], json!("answer"));
@@ -702,8 +734,9 @@ mod tests {
         });
 
         let req: OpenAiChatRequest = serde_json::from_value(raw).expect("deserialize");
-        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, true)
-            .expect("translate");
+        let translated =
+            translate_request(&req, None, "mistral-large-4-0".into(), None, true, false)
+                .expect("translate");
 
         let msgs = translated.payload["messages"].as_array().expect("messages");
         let norm_id_1 = msgs[1]["tool_calls"][0]["id"].as_str().expect("id1");
@@ -742,8 +775,9 @@ mod tests {
             ]
         });
         let req: OpenAiChatRequest = serde_json::from_value(raw).expect("deserialize");
-        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, true)
-            .expect("translate");
+        let translated =
+            translate_request(&req, None, "mistral-large-4-0".into(), None, true, false)
+                .expect("translate");
 
         let content = translated.payload["messages"][0]["content"]
             .as_array()
@@ -786,9 +820,9 @@ mod tests {
         }))
         .expect("deserialize");
 
-        let t1 = translate_request(&req1, None, "mistral-large-4-0".into(), None, true)
+        let t1 = translate_request(&req1, None, "mistral-large-4-0".into(), None, true, false)
             .expect("t1");
-        let t2 = translate_request(&req2, None, "mistral-large-4-0".into(), None, true)
+        let t2 = translate_request(&req2, None, "mistral-large-4-0".into(), None, true, false)
             .expect("t2");
 
         let a1 = t1.affinity_id.expect("affinity 1");
@@ -805,7 +839,14 @@ mod tests {
         }))
         .expect("deserialize");
         assert!(matches!(
-            translate_request(&empty_req, None, "mistral-large-4-0".into(), None, true),
+            translate_request(
+                &empty_req,
+                None,
+                "mistral-large-4-0".into(),
+                None,
+                true,
+                false
+            ),
             Err(ProxyError::InvalidRequest(_))
         ));
 
@@ -849,13 +890,11 @@ mod tests {
             "mistral-large-4-0".into(),
             Some("explicit-affinity"),
             false,
+            false,
         )
         .expect("translate");
 
-        assert_eq!(
-            translated.affinity_id.as_deref(),
-            Some("explicit-affinity")
-        );
+        assert_eq!(translated.affinity_id.as_deref(), Some("explicit-affinity"));
         assert_eq!(translated.payload["max_tokens"], json!(512));
         assert_eq!(translated.payload["top_p"], json!(0.95));
         assert!(translated.payload.get("tools").is_none());
@@ -867,7 +906,10 @@ mod tests {
             json!([{ "type": "thinking", "thinking": [{ "type": "text", "text": "alt reasoning" }] }])
         );
         assert_eq!(msgs[1]["tool_calls"][0]["id"], "custom_long_id");
-        assert_eq!(msgs[1]["tool_calls"][0]["function"]["arguments"], r#"{"k":1}"#);
+        assert_eq!(
+            msgs[1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"k":1}"#
+        );
         assert_eq!(msgs[2]["name"], "tool");
         assert!(msgs[2]["content"].is_array());
     }
@@ -883,8 +925,9 @@ mod tests {
         }))
         .expect("deserialize");
 
-        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, true)
-            .expect("translate");
+        let translated =
+            translate_request(&req, None, "mistral-large-4-0".into(), None, true, false)
+                .expect("translate");
         let tool_id = translated.payload["messages"][1]["tool_call_id"]
             .as_str()
             .expect("tool_call_id string");
@@ -916,8 +959,9 @@ mod tests {
         }))
         .expect("deserialize");
 
-        let translated = translate_request(&req, None, "mistral-large-4-0".into(), None, false)
-            .expect("translate");
+        let translated =
+            translate_request(&req, None, "mistral-large-4-0".into(), None, false, false)
+                .expect("translate");
         let assistant_id = translated.payload["messages"][1]["tool_calls"][0]["id"]
             .as_str()
             .expect("assistant tool_call id");
@@ -929,5 +973,77 @@ mod tests {
             "expected valid 9-char alphanumeric ID, got `{assistant_id}`"
         );
         assert_eq!(assistant_id, tool_id);
+    }
+
+    fn translate_budget(
+        model_id: &str,
+        reasoning_effort: Option<&str>,
+        max_tokens: Option<u32>,
+        min_reasoning_max_tokens: bool,
+    ) -> Value {
+        let mut raw = json!({
+            "model": model_id,
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        if let Some(tokens) = max_tokens {
+            raw["max_tokens"] = json!(tokens);
+        }
+        if let Some(effort) = reasoning_effort {
+            raw["reasoning_effort"] = json!(effort);
+        }
+        let req: OpenAiChatRequest = serde_json::from_value(raw).expect("deserialize");
+        let model = find_known_model(model_id);
+        translate_request(
+            &req,
+            model.as_ref(),
+            model_id.to_owned(),
+            None,
+            true,
+            min_reasoning_max_tokens,
+        )
+        .expect("translate")
+        .payload
+    }
+
+    #[test]
+    fn raises_small_max_tokens_to_model_max_for_reasoning_requests() {
+        // deepseek-v4-1-flash-1017 has max_output_tokens = 65536
+        let payload = translate_budget("deepseek-v4-1-flash-1017", Some("high"), Some(4000), true);
+        assert_eq!(payload["max_tokens"], json!(65_536));
+        assert_eq!(payload["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn never_lowers_a_larger_max_tokens_for_reasoning_requests() {
+        let payload = translate_budget(
+            "deepseek-v4-1-flash-1017",
+            Some("high"),
+            Some(100_000),
+            true,
+        );
+        assert_eq!(payload["max_tokens"], json!(100_000));
+    }
+
+    #[test]
+    fn leaves_max_tokens_unchanged_without_reasoning_or_when_disabled() {
+        // No reasoning effort sent upstream.
+        let no_reasoning = translate_budget("deepseek-v4-1-flash-1017", None, Some(4000), true);
+        assert_eq!(no_reasoning["max_tokens"], json!(4000));
+
+        // Explicitly disabled reasoning keeps the client budget.
+        let reasoning_none =
+            translate_budget("deepseek-v4-1-flash-1017", Some("none"), Some(4000), true);
+        assert_eq!(reasoning_none["max_tokens"], json!(4000));
+
+        // Feature disabled leaves reasoning requests unchanged.
+        let disabled =
+            translate_budget("deepseek-v4-1-flash-1017", Some("high"), Some(4000), false);
+        assert_eq!(disabled["max_tokens"], json!(4000));
+    }
+
+    #[test]
+    fn does_not_invent_a_max_tokens_budget_when_none_was_requested() {
+        let payload = translate_budget("deepseek-v4-1-flash-1017", Some("high"), None, true);
+        assert!(payload.get("max_tokens").is_none());
     }
 }
