@@ -82,7 +82,7 @@ fn build_nav_rail(state: &AppState, t: &ConsoleTheme) -> El {
         &state.overview.version
     };
     let vibe = if state.overview.vibe_version.is_empty() {
-        "3.1.5"
+        "—"
     } else {
         &state.overview.vibe_version
     };
@@ -162,8 +162,16 @@ fn build_nav_rail(state: &AppState, t: &ConsoleTheme) -> El {
             .gap(9.0)
             .center_y()
             .radius(6.0)
-            .fill(if active { t.nav_active_bg } else { Color::TRANSPARENT })
-            .hover(if active { Color::TRANSPARENT } else { t.row_hover })
+            .fill(if active {
+                t.nav_active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(if active {
+                Color::TRANSPARENT
+            } else {
+                t.row_hover
+            })
             .on_press(move |s: &mut AppState| s.select_nav(section));
 
         if active {
@@ -284,7 +292,12 @@ fn build_nav_rail(state: &AppState, t: &ConsoleTheme) -> El {
                 .w_full()
                 .center_y()
                 .gap(7.0)
-                .child(el().size(7.0, 7.0).radius(4.0).fill(dot_color).a11y_hidden())
+                .child(
+                    el().size(7.0, 7.0)
+                        .radius(4.0)
+                        .fill(dot_color)
+                        .a11y_hidden(),
+                )
                 .child(
                     text(conn_text)
                         .font(t.small_medium)
@@ -425,30 +438,32 @@ fn build_top_bar(state: &AppState, t: &ConsoleTheme) -> El {
             .key("primary-reconnect"),
     };
 
-    col().w_full().child(
-        row()
-            .key("top-bar")
-            .w_full()
-            .h(60.0)
-            .px(28.0)
-            .center_y()
-            .justify_between()
-            .fill(t.panel)
-            .child(
-                text(state.nav.title())
-                    .key("page-title")
-                    .font(t.title_lg)
-                    .color(t.ink),
-            )
-            .child(
-                row()
-                    .center_y()
-                    .gap(16.0)
-                    .child(status_strip)
-                    .child(primary_action),
-            ),
-    )
-    .child(Divider::horizontal().build(&t.kit))
+    col()
+        .w_full()
+        .child(
+            row()
+                .key("top-bar")
+                .w_full()
+                .h(60.0)
+                .px(28.0)
+                .center_y()
+                .justify_between()
+                .fill(t.panel)
+                .child(
+                    text(state.nav.title())
+                        .key("page-title")
+                        .font(t.title_lg)
+                        .color(t.ink),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(16.0)
+                        .child(status_strip)
+                        .child(primary_action),
+                ),
+        )
+        .child(Divider::horizontal().build(&t.kit))
 }
 
 fn metric_chip(t: &ConsoleTheme, dot: Option<Color>, label: &str, value: &str) -> El {

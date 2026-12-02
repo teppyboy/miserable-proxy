@@ -137,7 +137,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             default_temperature: Some(1.0),
             auto_compact_threshold: None,
             reasoning: Some(ReasoningSupport {
-                levels: sv(&["low", "high", "max"]),
+                levels: sv(&["low", "high", "xhigh", "max"]),
                 can_turn_off: true,
             }),
             input_price: 0.0,
@@ -223,6 +223,16 @@ pub fn find_known_model(model_id: &str) -> Option<ModelInfo> {
 
     let models = builtin_default_models();
 
+    // The EU deployment shares model capabilities, not an upstream model ID.
+    if stripped
+        .unwrap_or(trimmed)
+        .eq_ignore_ascii_case("zai-glm-5-3-flash-eu")
+    {
+        let mut profile = models.into_iter().find(|m| m.id == "zai-glm-5-3-flash")?;
+        profile.id = s("zai-glm-5-3-flash-eu");
+        return Some(profile);
+    }
+
     // Canonical ID matches take precedence over alias matches.
     if let Some(m) = models.iter().find(|m| {
         m.id.eq_ignore_ascii_case(trimmed)
@@ -231,14 +241,12 @@ pub fn find_known_model(model_id: &str) -> Option<ModelInfo> {
         return Some(m.clone());
     }
 
-    models
-        .into_iter()
-        .find(|m| {
-            m.aliases.iter().any(|alias| {
-                alias.eq_ignore_ascii_case(trimmed)
-                    || stripped.is_some_and(|seg| alias.eq_ignore_ascii_case(seg))
-            })
+    models.into_iter().find(|m| {
+        m.aliases.iter().any(|alias| {
+            alias.eq_ignore_ascii_case(trimmed)
+                || stripped.is_some_and(|seg| alias.eq_ignore_ascii_case(seg))
         })
+    })
 }
 
 #[cfg(test)]

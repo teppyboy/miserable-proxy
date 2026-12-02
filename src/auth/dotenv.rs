@@ -75,10 +75,7 @@ pub fn upsert_dotenv_var(path: &Path, key: &str, value: &str) -> Result<(), Prox
         }
     };
 
-    let line_ending = existing
-        .as_deref()
-        .map(detect_line_ending)
-        .unwrap_or("\n");
+    let line_ending = existing.as_deref().map(detect_line_ending).unwrap_or("\n");
     let formatted_value = format_dotenv_value(value);
 
     let mut out = String::new();
@@ -138,7 +135,7 @@ pub fn upsert_dotenv_var(path: &Path, key: &str, value: &str) -> Result<(), Prox
         out.push_str(line_ending);
     }
 
-    write_dotenv_secure(path, &out)
+    write_private_file(path, &out)
 }
 
 /// Remove all occurrences of `key` from the `.env` file at `path`.
@@ -182,15 +179,13 @@ pub fn remove_dotenv_var(path: &Path, key: &str) -> Result<bool, ProxyError> {
         return Ok(false);
     }
 
-    write_dotenv_secure(path, &out)?;
+    write_private_file(path, &out)?;
     Ok(true)
 }
 
 fn validate_env_key(key: &str) -> Result<(), ProxyError> {
     if key.is_empty()
-        || !key
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         || key.chars().next().is_some_and(|c| c.is_ascii_digit())
     {
         return Err(ProxyError::Config(format!(
@@ -252,7 +247,7 @@ fn format_dotenv_value(value: &str) -> String {
     escaped
 }
 
-fn write_dotenv_secure(path: &Path, content: &str) -> Result<(), ProxyError> {
+pub(super) fn write_private_file(path: &Path, content: &str) -> Result<(), ProxyError> {
     use std::io::Write;
 
     let parent = path
@@ -277,10 +272,7 @@ fn write_dotenv_secure(path: &Path, content: &str) -> Result<(), ProxyError> {
     #[cfg(not(unix))]
     let _ = existed;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(".env");
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(".env");
     let tmp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
 
     let write_res = (|| -> std::io::Result<()> {
@@ -305,7 +297,7 @@ fn write_dotenv_secure(path: &Path, content: &str) -> Result<(), ProxyError> {
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ProxyError::Config(format!(
-            "Failed to write temporary .env file `{}`: {err}",
+            "Failed to write temporary file `{}`: {err}",
             tmp_path.display()
         )));
     }
@@ -313,7 +305,7 @@ fn write_dotenv_secure(path: &Path, content: &str) -> Result<(), ProxyError> {
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(ProxyError::Config(format!(
-            "Failed to atomically replace .env file `{}`: {err}",
+            "Failed to atomically replace file `{}`: {err}",
             path.display()
         )));
     }

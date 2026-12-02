@@ -104,7 +104,10 @@ impl fmt::Debug for CreateAccountRequest {
         f.debug_struct("CreateAccountRequest")
             .field("label", &self.label)
             .field("api_key", &"[REDACTED]")
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("api_base", &self.api_base)
             .field("console_base_url", &self.console_base_url)
             .field("priority", &self.priority)
@@ -141,7 +144,10 @@ impl fmt::Debug for UpdateAccountRequest {
         f.debug_struct("UpdateAccountRequest")
             .field("label", &self.label)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("api_base", &self.api_base)
             .field("console_base_url", &self.console_base_url)
             .field("priority", &self.priority)
@@ -172,7 +178,10 @@ impl fmt::Debug for StartBrowserLoginRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StartBrowserLoginRequest")
             .field("label", &self.label)
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("console_base_url", &self.console_base_url)
             .finish()
     }
@@ -392,10 +401,7 @@ pub async fn test_account(
     Ok(Json(result))
 }
 
-fn prune_browser_login_sessions(
-    sessions: &mut HashMap<String, BrowserLoginSession>,
-    now: Instant,
-) {
+fn prune_browser_login_sessions(sessions: &mut HashMap<String, BrowserLoginSession>, now: Instant) {
     sessions.retain(|_, session| {
         now.saturating_duration_since(session.updated_at) < BROWSER_LOGIN_SESSION_TTL
     });
@@ -434,7 +440,7 @@ pub async fn start_browser_login(
 
     let http = build_http_client_with_proxy(
         Duration::from_secs(30),
-        state.config.enable_system_trust_store,
+        &state.config,
         false,
         proxy_url.as_deref(),
     )?;
@@ -449,8 +455,8 @@ pub async fn start_browser_login(
     let (code_verifier, code_challenge) = generate_pkce_pair()?;
     let process = client.create_process(&code_challenge).await?;
 
-    let expires_in_secs = u64::try_from((process.expires_at - Utc::now()).num_seconds().max(1))
-        .unwrap_or(300);
+    let expires_in_secs =
+        u64::try_from((process.expires_at - Utc::now()).num_seconds().max(1)).unwrap_or(300);
     let session_id = format!("bl_{}", &Uuid::new_v4().simple().to_string()[..12]);
 
     {
@@ -506,9 +512,8 @@ pub async fn start_browser_login(
                     consecutive_failures = 0;
                     match poll_res.status.to_ascii_lowercase().as_str() {
                         "completed" => {
-                            let Some(exchange_token) = poll_res
-                                .exchange_token
-                                .filter(|t| !t.trim().is_empty())
+                            let Some(exchange_token) =
+                                poll_res.exchange_token.filter(|t| !t.trim().is_empty())
                             else {
                                 final_state = BrowserLoginSession {
                                     status: "failed".to_owned(),
@@ -526,8 +531,10 @@ pub async fn start_browser_login(
                                 .await
                             {
                                 Ok(api_key) => {
-                                    let cred =
-                                        make_api_key_credential(&api_key, CredentialSource::CliFlag);
+                                    let cred = make_api_key_credential(
+                                        &api_key,
+                                        CredentialSource::CliFlag,
+                                    );
                                     let info = whoami::fetch_whoami(
                                         &http,
                                         &console_base_url,
@@ -541,9 +548,7 @@ pub async fn start_browser_login(
                                         .clone()
                                         .or_else(|| {
                                             info.as_ref().and_then(|i| {
-                                                i.email
-                                                    .clone()
-                                                    .or_else(|| i.workspace_name.clone())
+                                                i.email.clone().or_else(|| i.workspace_name.clone())
                                             })
                                         })
                                         .unwrap_or_else(|| "Mistral Browser Account".to_owned());
@@ -665,10 +670,9 @@ pub async fn get_browser_login_status(
 ) -> Result<Json<BrowserLoginSession>, ProxyError> {
     let mut sessions = state.browser_logins.write().await;
     prune_browser_login_sessions(&mut sessions, Instant::now());
-    let session = sessions
-        .get(&session_id)
-        .cloned()
-        .ok_or_else(|| ProxyError::NotFound(format!("Browser login session `{session_id}` not found")))?;
+    let session = sessions.get(&session_id).cloned().ok_or_else(|| {
+        ProxyError::NotFound(format!("Browser login session `{session_id}` not found"))
+    })?;
     Ok(Json(session))
 }
 
@@ -786,18 +790,11 @@ pub async fn get_pi_config(
     State(state): State<Arc<AppState>>,
     Query(query): Query<PiConfigQuery>,
 ) -> Result<Json<PiConfigPreviewResponse>, ProxyError> {
-    let opts = default_pi_options(
-        &state,
-        query.provider,
-        query.base_url,
-        None,
-        query.dynamic,
-    );
+    let opts = default_pi_options(&state, query.provider, query.base_url, None, query.dynamic);
     let models = state.catalog.list_models().await;
     let json = build_pi_models_file_json(&opts, &models);
-    let pretty_json = serde_json::to_string_pretty(&json).map_err(|err| {
-        ProxyError::Internal(format!("Failed to format Pi config JSON: {err}"))
-    })?;
+    let pretty_json = serde_json::to_string_pretty(&json)
+        .map_err(|err| ProxyError::Internal(format!("Failed to format Pi config JSON: {err}")))?;
 
     let target_path = state
         .config
@@ -819,13 +816,7 @@ pub async fn write_pi_config(
     payload: Result<Json<WritePiConfigRequest>, JsonRejection>,
 ) -> Result<Json<WritePiConfigResponse>, ProxyError> {
     let Json(req) = payload.map_err(|rej| ProxyError::InvalidRequest(rej.body_text()))?;
-    let opts = default_pi_options(
-        &state,
-        req.provider,
-        req.base_url,
-        req.api_key,
-        req.dynamic,
-    );
+    let opts = default_pi_options(&state, req.provider, req.base_url, req.api_key, req.dynamic);
     let target = state
         .config
         .pi_models_path
@@ -951,7 +942,10 @@ fn normalized_rel_key(rel_path: &Path) -> Option<String> {
     }
 }
 
-fn serve_embedded_asset(headers: &HeaderMap, asset: &'static embedded_ui::EmbeddedAsset) -> Response {
+fn serve_embedded_asset(
+    headers: &HeaderMap,
+    asset: &'static embedded_ui::EmbeddedAsset,
+) -> Response {
     let etag_header = HeaderValue::from_str(asset.etag);
 
     if embedded_ui::etag_matches(headers, asset.etag) {
@@ -1060,10 +1054,7 @@ async fn serve_ui_from_disk(
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, HeaderValue::from_static(content_type))
-                .header(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-cache"),
-                )
+                .header(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"))
                 .header(
                     header::X_CONTENT_TYPE_OPTIONS,
                     HeaderValue::from_static("nosniff"),

@@ -1,4 +1,4 @@
-//! Cross-platform OS keyring integration compatible with Mistral Vibe v3.1.5.
+//! Cross-platform OS keyring integration compatible with Mistral Vibe.
 //!
 //! Service & account conventions:
 //! - Primary API key service: `ai.mistral.vibe` (legacy read/delete fallback: `vibe`)
@@ -274,7 +274,9 @@ fn platform_get(service: &str, account: &str) -> Result<Option<String>, ProxyErr
 
     // 3. Fallback to default `keyring::Entry::new(service, account)` naming (`{account}.{service}`).
     let default_entry = keyring::Entry::new(service, account).map_err(|err| {
-        ProxyError::Config(format!("Failed to build default Windows keyring entry: {err}"))
+        ProxyError::Config(format!(
+            "Failed to build default Windows keyring entry: {err}"
+        ))
     })?;
     match default_entry.get_password() {
         Ok(pw) => Ok(Some(pw)),
@@ -309,9 +311,7 @@ fn platform_set(service: &str, account: &str, value: &str) -> Result<(), ProxyEr
 
     let entry = windows_entry_for_target(&target)?;
     entry.set_password(value).map_err(|err| {
-        ProxyError::Config(format!(
-            "Failed to store Windows keyring credential: {err}"
-        ))
+        ProxyError::Config(format!("Failed to store Windows keyring credential: {err}"))
     })?;
 
     // Set the credential's `username` attribute to match Python WinVaultKeyring.
@@ -577,9 +577,11 @@ mod tests {
                 .expect("get"),
             None
         );
-        assert!(set_secret(VIBE_KEYRING_SERVICE, "MISTRAL_API_KEY", "sk-test")
-            .await
-            .is_err());
+        assert!(
+            set_secret(VIBE_KEYRING_SERVICE, "MISTRAL_API_KEY", "sk-test")
+                .await
+                .is_err()
+        );
         assert!(!delete_secret(VIBE_KEYRING_SERVICE, "MISTRAL_API_KEY")
             .await
             .expect("delete"));
@@ -611,7 +613,9 @@ mod tests {
         );
 
         // Newlines, carriage returns, and NUL bytes must be rejected to prevent command splitting.
-        assert!(format_macos_security_add_command("svc", "acc", "line1\nadd-generic-password").is_err());
+        assert!(
+            format_macos_security_add_command("svc", "acc", "line1\nadd-generic-password").is_err()
+        );
         assert!(format_macos_security_add_command("svc", "acc", "line1\rline2").is_err());
         assert!(format_macos_security_add_command("svc\0bad", "acc", "val").is_err());
         assert!(format_macos_security_add_command("svc", "acc\nbad", "val").is_err());

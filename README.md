@@ -4,23 +4,34 @@
 [![Release](https://img.shields.io/github/v/release/teppyboy/miserable-proxy)](https://github.com/teppyboy/miserable-proxy/releases)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-`miserable-proxy` is a Rust proxy that reimplements the authentication, model catalog, and chat transport layer of [Mistral Vibe](https://github.com/mistralai/mistral-vibe) (`v3.1.5`) behind an OpenAI-compatible Chat Completions endpoint. It connects [Pi Coding Agent](https://pi.dev) and other OpenAI clients to Mistral Vibe accounts, and includes multi-account pooling, per-account HTTP or SOCKS5 proxies, failover, and a bundled management UI built with [Rune](https://github.com/anomalyco/rune).
+`miserable-proxy` is a Rust proxy that reimplements the authentication, model catalog, and chat transport layer of [Mistral Vibe 3.2.0](https://github.com/mistralai/mistral-vibe/releases/tag/v3.2.0) behind an OpenAI-compatible Chat Completions endpoint. It connects [Pi Coding Agent](https://pi.dev) and other OpenAI clients to Mistral Vibe accounts, and includes multi-account pooling, per-account HTTP or SOCKS5 proxies, failover, and a bundled management UI built with [Rune](https://github.com/anomalyco/rune).
 
 ## How it works
 
 ### Authentication and credentials
 
-The proxy follows Mistral Vibe's credential lookup order: `--api-key`, `MISTRAL_VIBE_API_KEY` or `MISTRAL_API_KEY`, local `./.env`, `$VIBE_HOME/.env`, and OS keyring entries under `ai.mistral.vibe` (including Windows Credential Manager WinVault target names). You can also sign in through Mistral Console's PKCE browser flow (`POST https://console.mistral.ai/api/vibe/sign-in`), or opt into experimental CLI OIDC login against `https://auth.mistral.ai` with JWKS ID-token validation, token refresh, RFC 7009 revocation, and `/v1/users/me/workspaces` tenant headers (`x-external-organization-id` and `x-external-workspace-id`). Account plans and tenant API bases are discovered through `/api/vibe/whoami` for API keys and `/api/vibe/account-context` for OIDC.
+The proxy honors Vibe's saved API-key or OIDC choice in `$VIBE_HOME/auth_mechanism.json` before the `VIBE_CLI_OIDC_ENABLED` rollout default. Pass `--oidc` to force OIDC. In API-key mode, the proxy checks `--api-key`, `MISTRAL_VIBE_API_KEY` or `MISTRAL_API_KEY`, local `./.env`, `$VIBE_HOME/.env`, and OS keyring entries under `ai.mistral.vibe` (including Windows Credential Manager WinVault target names). You can also sign in through Mistral Console's PKCE browser flow (`POST https://console.mistral.ai/api/vibe/sign-in`), or opt into experimental CLI OIDC login against `https://auth.mistral.ai` with JWKS ID-token validation, token refresh, RFC 7009 revocation, and `/v1/users/me/workspaces` tenant headers (`x-external-organization-id` and `x-external-workspace-id`). Account plans and tenant API bases are discovered through `/api/vibe/whoami` for API keys and `/api/vibe/account-context` for OIDC.
+
+### Mutual TLS
+
+Like Vibe 3.2.0, the proxy reads `client_cert`, `client_key`, and `client_key_passphrase` from `$VIBE_HOME/config.toml`; `VIBE_CLIENT_CERT`, `VIBE_CLIENT_KEY`, and `VIBE_CLIENT_KEY_PASSPHRASE` override them. The certificate is presented by every outbound HTTPS client, including model calls, catalog refreshes, sign-in, OIDC, and per-account proxies. Use absolute paths (`~` is expanded). A certificate that cannot be loaded is logged, and connections continue without it.
+
+```toml
+client_cert = "~/certs/vibe.pem"
+client_key = "~/certs/vibe.key"
+```
 
 ### Model catalog and protocol translation
 
-Model discovery merges Mistral Vibe's `/v1/model-catalog?surface=vibe-code` (ADR-0014) with `/v1/models` and built-in profiles for models such as `mistral-large-4-0`, `mistral-medium-latest`, `zai-glm-5-3`, `zai-glm-5-3-flash`, `deepseek-v4-1-flash-1017`, `mistral-large-2512`, and `codestral-latest`. Reasoning effort values are fitted to each model's supported levels: for example, `off` and `none` map to `low` and `xhigh` and `max` map to `high` on `mistral-large-4-0`, while `reasoning_effort` is omitted for models without reasoning support.
+For self-hosted deployments, set `enable_builtin_models = false` in `$VIBE_HOME/config.toml` to stop advertising or resolving offline model defaults. Live models can still use known capability metadata.
+
+Model discovery merges Mistral Vibe's `/v1/model-catalog?surface=vibe-code` (ADR-0014) with `/v1/models` and built-in profiles for models such as `mistral-large-4-0`, `mistral-medium-latest`, `zai-glm-5-3`, `zai-glm-5-3-flash` (including the separate `zai-glm-5-3-flash-eu` deployment), `deepseek-v4-1-flash-1017`, `mistral-large-2512`, and `codestral-latest`. Reasoning effort values are fitted to each model's supported levels: for example, `off` and `none` map to `low` and `xhigh` and `max` map to `high` on `mistral-large-4-0`, while `reasoning_effort` is omitted for models without reasoning support.
 
 Incoming OpenAI Chat Completions requests are translated for Mistral's API before forwarding. The proxy strips fields Mistral rejects (`store`, `stream_options`, `prompt_cache_key`, `service_tier`, and tool `strict`), maps `max_completion_tokens` to `max_tokens`, `developer` to `system`, and `seed` to `random_seed`, omits `top_p` when `temperature` is `0`, caps requests at 8 images, fills in missing tool message names, and bijectively normalizes non-9-character `tool_call_id` values. Assistant `reasoning_content` is replayed as Mistral `thinking` chunks only on models that accept reasoning input.
 
 Mistral counts reasoning tokens against `max_tokens`, so a small client budget can be spent entirely on thinking and end as `finish_reason: "length"`. For reasoning requests the proxy raises `max_tokens` to the model's `max_output_tokens` when the client asked for less (never lowering it) and leaves non-reasoning requests alone; disable this with `--min-reasoning-max-tokens false` or `MISERABLE_PROXY_MIN_REASONING_MAX_TOKENS=0`.
 
-Streaming responses translate mixed `thinking` and `text` chunks, tool call deltas, usage statistics, `"model_length"` finish reasons (mapped to `"length"`), and `[DONE]` into OpenAI SSE frames. Upstream requests send Mistral Vibe's `User-Agent` (`mistral-client-python/Mistral-Vibe/3.1.5`) and deterministic `x-affinity` headers, forward `mistral-correlation-id` and `x-miserable-account-id`, and enforce stream idle timeouts.
+Streaming responses translate mixed `thinking` and `text` chunks, tool call deltas, usage statistics, `"model_length"` finish reasons (mapped to `"length"`), and `[DONE]` into OpenAI SSE frames. Transient upstream SSE errors can be retried in the first five seconds after upstream headers arrive, before any completion data is sent. After output starts, errors are forwarded instead of replaying the request. Upstream requests send Mistral Vibe's `User-Agent` (`mistral-client-python/Mistral-Vibe/3.2.0`) and deterministic `x-affinity` headers, forward `mistral-correlation-id` and `x-miserable-account-id`, and enforce stream idle timeouts.
 
 ### Multi-account pool and per-account proxies
 
@@ -231,7 +242,10 @@ Binding `--host` to a non-loopback address such as `0.0.0.0` is refused unless y
 | `MISERABLE_PROXY_CONSOLE_URL` | `https://console.mistral.ai` | Mistral Console base URL for sign-in and `/whoami` |
 | `MISERABLE_PROXY_UI_DIR` | unset | Disk directory override for `/ui/` static assets |
 | `MISERABLE_PROXY_SERVER` | `http://127.0.0.1:8787` | Target proxy URL for `miserable-ui` |
-| `VIBE_CLI_OIDC_ENABLED` | `0` | Set to `1` or `true` to enable experimental CLI OIDC mode |
+| `VIBE_CLIENT_CERT` | unset | PEM client certificate for mTLS; may also contain the private key |
+| `VIBE_CLIENT_KEY` | unset | PEM private key for `VIBE_CLIENT_CERT` when stored separately |
+| `VIBE_CLIENT_KEY_PASSPHRASE` | unset | Passphrase for an encrypted PKCS#8 client key |
+| `VIBE_CLI_OIDC_ENABLED` | `0` | Default to experimental CLI OIDC mode when no auth mechanism is saved; `--oidc` overrides the saved choice |
 
 ## Development and testing
 

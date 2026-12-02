@@ -451,7 +451,11 @@ fn parse_reasoning_support(val: Option<&Value>) -> Option<ReasoningSupport> {
     }
 }
 
-fn collect_aliases(val: Option<&Value>, canonical_id: &str, known: Option<&ModelInfo>) -> Vec<String> {
+fn collect_aliases(
+    val: Option<&Value>,
+    canonical_id: &str,
+    known: Option<&ModelInfo>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     seen.insert(canonical_id.to_ascii_lowercase());
@@ -510,9 +514,7 @@ impl CatalogState {
         for (idx, model) in models.iter().enumerate() {
             id_index.entry(model.id.to_ascii_lowercase()).or_insert(idx);
             for alias in &model.aliases {
-                alias_index
-                    .entry(alias.to_ascii_lowercase())
-                    .or_insert(idx);
+                alias_index.entry(alias.to_ascii_lowercase()).or_insert(idx);
             }
         }
 
@@ -537,12 +539,14 @@ pub struct ModelCatalog {
 impl ModelCatalog {
     /// Create a new catalog seeded with built-in default models.
     pub fn new(config: ProxyConfig, http: reqwest::Client) -> Result<Self, ProxyError> {
-        let http_no_redirect = crate::auth::build_http_client(
-            CATALOG_REQUEST_TIMEOUT,
-            config.enable_system_trust_store,
-            false,
-        )?;
-        let initial = CatalogState::from_models(builtin_default_models(), None);
+        let http_no_redirect =
+            crate::auth::build_http_client(CATALOG_REQUEST_TIMEOUT, &config, false)?;
+        let models = if config.enable_builtin_models {
+            builtin_default_models()
+        } else {
+            Vec::new()
+        };
+        let initial = CatalogState::from_models(models, None);
         Ok(Self {
             state: Arc::new(RwLock::new(initial)),
             config,
@@ -709,8 +713,10 @@ impl ModelCatalog {
         }
 
         // 3. Built-in known models fallback.
-        if let Some(known) = find_known_model(trimmed) {
-            return (known.id.clone(), Some(known));
+        if self.config.enable_builtin_models {
+            if let Some(known) = find_known_model(trimmed) {
+                return (known.id.clone(), Some(known));
+            }
         }
 
         (trimmed.to_owned(), None)
@@ -785,13 +791,23 @@ fn merge_catalog_and_v1_models(
         for model in v1 {
             let key = model.id.to_ascii_lowercase();
             if let Some(&existing_idx) = id_to_idx.get(&key) {
-                merge_aliases_into(&mut merged[existing_idx], &model.aliases, &mut alias_to_idx, existing_idx);
+                merge_aliases_into(
+                    &mut merged[existing_idx],
+                    &model.aliases,
+                    &mut alias_to_idx,
+                    existing_idx,
+                );
                 continue;
             }
             if let Some(&existing_idx) = alias_to_idx.get(&key) {
                 // `/v1/models` exposes alias entries (e.g. `mistral-large-latest`) as standalone
                 // objects; keep the canonical catalog entry and fold any extra aliases onto it.
-                merge_aliases_into(&mut merged[existing_idx], &model.aliases, &mut alias_to_idx, existing_idx);
+                merge_aliases_into(
+                    &mut merged[existing_idx],
+                    &model.aliases,
+                    &mut alias_to_idx,
+                    existing_idx,
+                );
                 continue;
             }
             let idx = merged.len();
@@ -962,9 +978,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn self_hosted_catalog_can_disable_offline_models() {
+        let mut config = ProxyConfig::load_default();
+        config.enable_builtin_models = false;
+        let catalog = ModelCatalog::new(config, reqwest::Client::new()).unwrap();
+        assert!(catalog.list_models().await.is_empty());
+        let (id, info) = catalog.resolve_model("mistral-large-latest").await;
+        assert_eq!(id, "mistral-large-latest");
+        assert!(info.is_none());
+
+        let models = parse_v1_models_response(&json!({"data": [{
+            "id": "mistral-large-4-0",
+            "capabilities": { "function_calling": true }
+        }]}))
+        .unwrap();
+        catalog.set_models_for_test(models);
+        let (_, info) = catalog.resolve_model("mistral-large-latest").await;
+        assert!(info.unwrap().supports_vision);
+    }
+
+    #[tokio::test]
     async fn catalog_resolves_aliases_and_merges() {
-        let catalog =
-            ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new()).expect("catalog");
+        let catalog = ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new())
+            .expect("catalog");
         assert!(catalog.is_stale(Duration::from_secs(60)).await);
 
         let (canon, info) = catalog.resolve_model("mistral-large-latest").await;
@@ -1041,13 +1077,13 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let catalog =
-            ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new()).expect("catalog");
+        let catalog = ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new())
+            .expect("catalog");
         let api_base = format!("http://{addr}/v1");
         let count = catalog
             .refresh_with_headers(
                 &api_base,
-                "mistral-client-python/Mistral-Vibe/3.1.5",
+                &crate::config::mistral_vibe_user_agent(),
                 &[("Authorization".to_owned(), "Bearer test-key".to_owned())],
                 false,
             )

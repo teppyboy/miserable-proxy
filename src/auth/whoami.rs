@@ -100,7 +100,9 @@ fn contains_dot_dot(raw_url: &str) -> bool {
         return false;
     };
     let path_and_more = &after_scheme[slash_idx..];
-    let path_end = path_and_more.find(['?', '#']).unwrap_or(path_and_more.len());
+    let path_end = path_and_more
+        .find(['?', '#'])
+        .unwrap_or(path_and_more.len());
     let raw_path = &path_and_more[..path_end];
 
     raw_path.split(['/', '\\']).any(|seg| {
@@ -181,10 +183,7 @@ pub async fn fetch_whoami(
 
     if !status.is_success() {
         let (message, error_type, code) = parse_upstream_error_body(&body);
-        if matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ) {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(ProxyError::UpstreamAuth {
                 status: status.as_u16(),
                 message,
@@ -264,14 +263,8 @@ mod tests {
         );
         assert_eq!(derive_user_plan("mistral_code", "X"), None);
 
-        assert_eq!(
-            derive_user_plan("api", "FREE").as_deref(),
-            Some("Free API")
-        );
-        assert_eq!(
-            derive_user_plan("api", "PAYG").as_deref(),
-            Some("PAYG API")
-        );
+        assert_eq!(derive_user_plan("api", "FREE").as_deref(), Some("Free API"));
+        assert_eq!(derive_user_plan("api", "PAYG").as_deref(), Some("PAYG API"));
         assert_eq!(derive_user_plan("api", "").as_deref(), Some("PAYG API"));
         assert_eq!(derive_user_plan("other", "FREE"), None);
     }
@@ -334,6 +327,45 @@ mod tests {
         let norm2 = normalize_whoami(personal);
         assert_eq!(norm2.user_plan.as_deref(), Some("PAYG API"));
         assert_eq!(norm2.is_pro_plan, Some(true));
+    }
+
+    #[tokio::test]
+    async fn account_context_distinguishes_forbidden_from_invalid_credentials() {
+        use axum::{http::StatusCode, routing::get, Router};
+        let app = Router::new().route(
+            "/api/vibe/account-context",
+            get(|headers: axum::http::HeaderMap| async move {
+                if headers["authorization"] == "Bearer forbidden" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::new();
+        let mut cred = ResolvedCredential {
+            kind: CredentialKind::OidcIdToken,
+            bearer_token: "forbidden".into(),
+            extra_headers: Vec::new(),
+            follow_redirects: false,
+            source: crate::auth::CredentialSource::OidcSession,
+            revision: "test".into(),
+        };
+        let forbidden = fetch_whoami(&client, &base, &cred, "ua").await.unwrap_err();
+        assert!(matches!(
+            forbidden,
+            ProxyError::UpstreamHttp { status: 403, .. }
+        ));
+        cred.bearer_token = "unauthorized".into();
+        let unauthorized = fetch_whoami(&client, &base, &cred, "ua").await.unwrap_err();
+        assert!(matches!(
+            unauthorized,
+            ProxyError::UpstreamAuth { status: 401, .. }
+        ));
     }
 
     #[tokio::test]

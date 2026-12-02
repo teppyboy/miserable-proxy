@@ -268,7 +268,7 @@ impl Default for AppState {
             overview: AdminOverviewResponse {
                 service: "miserable-proxy".into(),
                 version: "0.1.0".into(),
-                vibe_version: "3.1.5".into(),
+                vibe_version: String::new(),
                 license: "Apache-2.0".into(),
                 listen_url: server.clone(),
                 openai_base_url: openai_base.clone(),
@@ -395,7 +395,9 @@ impl AppState {
                 m.id.to_ascii_lowercase().contains(&q)
                     || m.display_name.to_ascii_lowercase().contains(&q)
                     || m.publisher.to_ascii_lowercase().contains(&q)
-                    || m.aliases.iter().any(|a| a.to_ascii_lowercase().contains(&q))
+                    || m.aliases
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase().contains(&q))
             })
             .collect()
     }
@@ -429,11 +431,8 @@ impl AppState {
                 }
             })
         } else {
-            let models_json: Vec<serde_json::Value> = self
-                .models
-                .iter()
-                .map(build_local_pi_model_json)
-                .collect();
+            let models_json: Vec<serde_json::Value> =
+                self.models.iter().map(build_local_pi_model_json).collect();
             serde_json::json!({
                 "providers": {
                     provider: {
@@ -699,7 +698,10 @@ impl AppState {
                         );
                     }
                     Err(err) => {
-                        s.set_banner(BannerKind::Error, format!("Failed writing Pi config: {err}"));
+                        s.set_banner(
+                            BannerKind::Error,
+                            format!("Failed writing Pi config: {err}"),
+                        );
                     }
                 }
                 true
@@ -788,7 +790,11 @@ impl AppState {
 
     pub fn save_default_model(&mut self) {
         let value = self.default_model_input.text.trim().to_owned();
-        self.overview.default_model = if value.is_empty() { None } else { Some(value.clone()) };
+        self.overview.default_model = if value.is_empty() {
+            None
+        } else {
+            Some(value.clone())
+        };
         let Some(handle) = self.handle.clone() else {
             self.set_banner(BannerKind::Success, "Default model updated.");
             return;
@@ -909,10 +915,7 @@ impl AppState {
                         );
                     }
                     Err(err) => {
-                        s.set_banner(
-                            BannerKind::Error,
-                            format!("Reset account failed: {err}"),
-                        );
+                        s.set_banner(BannerKind::Error, format!("Reset account failed: {err}"));
                     }
                 }
                 true
@@ -927,7 +930,10 @@ impl AppState {
         };
         self.testing_account_id = Some(id.clone());
         let cfg = self.client_config();
-        let path = format!("/api/admin/accounts/{}/test", api::encode_query_component(&id));
+        let path = format!(
+            "/api/admin/accounts/{}/test",
+            api::encode_query_component(&id)
+        );
         api::dispatch_json::<AppState, TestAccountResponse>(
             handle,
             cfg,
@@ -1060,10 +1066,7 @@ impl AppState {
         let proxy_url = form.proxy_url.text.trim().to_owned();
         let api_base = form.api_base.text.trim().to_owned();
         let console_base_url = form.console_base_url.text.trim().to_owned();
-        let proxy_unchanged = form
-            .initial_proxy_display
-            .as_deref()
-            .map(str::trim)
+        let proxy_unchanged = form.initial_proxy_display.as_deref().map(str::trim)
             == Some(proxy_url.as_str())
             && !proxy_url.is_empty();
         UpdateAccountRequest {
@@ -1414,7 +1417,7 @@ impl AppState {
         self.overview = AdminOverviewResponse {
             service: "miserable-proxy".into(),
             version: "0.1.0".into(),
-            vibe_version: "3.1.5".into(),
+            vibe_version: "3.2.0".into(),
             license: "Apache-2.0".into(),
             uptime_secs: 14_820,
             listen_url: "http://127.0.0.1:8787".into(),
@@ -1563,7 +1566,11 @@ impl AppState {
                 supports_vision: false,
                 reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
                 can_turn_off_reasoning: false,
-                aliases: vec!["glm-5-3".into(), "zai-glm-5".into(), "zai-glm-latest".into()],
+                aliases: vec![
+                    "glm-5-3".into(),
+                    "zai-glm-5".into(),
+                    "zai-glm-latest".into(),
+                ],
             },
             ModelEntry {
                 id: "deepseek-v4-1-flash-1017".into(),
@@ -1573,7 +1580,7 @@ impl AppState {
                 context_window: 1_048_576,
                 max_output_tokens: Some(65_536),
                 supports_vision: true,
-                reasoning_levels: vec!["low".into(), "high".into(), "max".into()],
+                reasoning_levels: vec!["low".into(), "high".into(), "xhigh".into(), "max".into()],
                 can_turn_off_reasoning: true,
                 aliases: vec![],
             },
@@ -1707,9 +1714,7 @@ fn build_local_thinking_level_map(levels: &[String], can_turn_off: bool) -> serd
         }
     }
 
-    if !matched_any
-        && let Some(fallback) = levels.last()
-    {
+    if !matched_any && let Some(fallback) = levels.last() {
         map.insert(
             "high".to_owned(),
             serde_json::Value::String(fallback.clone()),
@@ -1721,7 +1726,11 @@ fn build_local_thinking_level_map(levels: &[String], can_turn_off: bool) -> serd
 
 fn non_empty_opt(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() { None } else { Some(t.to_owned()) }
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_owned())
+    }
 }
 
 fn mask_key_preview(raw: &str) -> String {

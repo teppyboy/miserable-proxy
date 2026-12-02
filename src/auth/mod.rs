@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{ProxyConfig, DEFAULT_MISTRAL_API_ENV_KEY, VIBE_PROXY_API_ENV_KEY};
+use crate::config::{
+    ClientCertificate, ProxyConfig, DEFAULT_MISTRAL_API_ENV_KEY, VIBE_PROXY_API_ENV_KEY,
+};
 use crate::error::ProxyError;
 
 /// Type of resolved Mistral credential.
@@ -81,20 +83,20 @@ pub struct LoginOutcome {
     pub whoami: Option<whoami::WhoAmIResult>,
 }
 
-/// Build a rustls-backed `reqwest::Client` honoring timeout, OS trust store, and redirect policy.
+/// Build a rustls-backed `reqwest::Client` honoring timeout, trust, mTLS, and redirect policy.
 pub fn build_http_client(
     timeout: Duration,
-    enable_system_trust_store: bool,
+    config: &ProxyConfig,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, ProxyError> {
-    build_http_client_with_proxy(timeout, enable_system_trust_store, follow_redirects, None)
+    build_http_client_with_proxy(timeout, config, follow_redirects, None)
 }
 
-/// Build a rustls-backed `reqwest::Client` honoring timeout, OS trust store, redirect policy,
+/// Build a rustls-backed `reqwest::Client` honoring timeout, trust, mTLS, redirect policy,
 /// and an optional explicit per-account HTTP/HTTPS/SOCKS5 proxy URL.
 pub fn build_http_client_with_proxy(
     timeout: Duration,
-    enable_system_trust_store: bool,
+    config: &ProxyConfig,
     follow_redirects: bool,
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Client, ProxyError> {
@@ -102,7 +104,20 @@ pub fn build_http_client_with_proxy(
         .use_rustls_tls()
         .timeout(timeout)
         .tls_built_in_webpki_certs(true)
-        .tls_built_in_native_certs(enable_system_trust_store);
+        .tls_built_in_native_certs(config.enable_system_trust_store);
+
+    if let Some(certificate) = &config.client_certificate {
+        match load_client_identity(certificate) {
+            Ok(identity) => builder = builder.identity(identity),
+            // Match Vibe: a bad optional identity is logged, and servers that do not ask for one still work.
+            Err(err) => tracing::warn!(
+                cert_file = %certificate.cert_file.display(),
+                key_file = ?certificate.key_file,
+                error = %err,
+                "failed to load client certificate"
+            ),
+        }
+    }
 
     if !follow_redirects {
         builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -122,6 +137,50 @@ pub fn build_http_client_with_proxy(
     builder
         .build()
         .map_err(|err| ProxyError::Config(format!("Failed to initialize HTTP client: {err}")))
+}
+
+fn load_client_identity(certificate: &ClientCertificate) -> Result<reqwest::Identity, String> {
+    use pkcs8::der::pem::PemLabel;
+
+    let cert = std::fs::read(&certificate.cert_file)
+        .map_err(|err| format!("failed to read client_cert: {err}"))?;
+    let key = match &certificate.key_file {
+        Some(path) => {
+            std::fs::read(path).map_err(|err| format!("failed to read client_key: {err}"))?
+        }
+        None => cert.clone(),
+    };
+    let key = std::str::from_utf8(&key).map_err(|_| "client key is not PEM text".to_owned())?;
+    let encrypted = pem_block(key, pkcs8::EncryptedPrivateKeyInfo::PEM_LABEL);
+    let key = if let Some(encrypted) = encrypted {
+        let password = certificate.key_password.as_deref().unwrap_or_default();
+        let (_, document) = pkcs8::SecretDocument::from_pem(encrypted)
+            .map_err(|err| format!("invalid encrypted client key: {err}"))?;
+        let decrypted = pkcs8::EncryptedPrivateKeyInfo::try_from(document.as_bytes())
+            .and_then(|key| key.decrypt(password))
+            .map_err(|_| "failed to decrypt client key".to_owned())?;
+        decrypted
+            .to_pem(pkcs8::PrivateKeyInfo::PEM_LABEL, pkcs8::LineEnding::LF)
+            .map_err(|err| format!("failed to decode decrypted client key: {err}"))?
+            .to_string()
+    } else {
+        key.to_owned()
+    };
+
+    let mut pem = cert;
+    if certificate.key_file.is_some() || encrypted.is_some() {
+        pem.push(b'\n');
+        pem.extend_from_slice(key.as_bytes());
+    }
+    reqwest::Identity::from_pem(&pem).map_err(|err| err.to_string())
+}
+
+fn pem_block<'a>(pem: &'a str, label: &str) -> Option<&'a str> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = pem.find(&begin)?;
+    let stop = pem[start..].find(&end)? + start + end.len();
+    Some(&pem[start..stop])
 }
 
 /// Compute a non-secret SHA-256 hex digest uniquely identifying a credential revision.
@@ -151,6 +210,36 @@ pub fn credential_revision(
     hex
 }
 
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AuthMechanism {
+    ApiKey,
+    Oidc,
+}
+
+#[derive(serde::Deserialize)]
+struct SavedAuthMechanism {
+    mechanism: AuthMechanism,
+}
+
+fn auth_mechanism_path(config: &ProxyConfig) -> PathBuf {
+    config.vibe_home.join("auth_mechanism.json")
+}
+
+fn saved_auth_mechanism(config: &ProxyConfig) -> Option<AuthMechanism> {
+    let raw = std::fs::read_to_string(auth_mechanism_path(config)).ok()?;
+    serde_json::from_str::<SavedAuthMechanism>(&raw)
+        .ok()
+        .map(|saved| saved.mechanism)
+}
+
+fn uses_oidc(config: &ProxyConfig, saved: Option<AuthMechanism>) -> bool {
+    config.force_oidc
+        || saved.map_or(config.oidc_enabled, |mode| {
+            matches!(mode, AuthMechanism::Oidc)
+        })
+}
+
 struct AuthManagerInner {
     config: ProxyConfig,
     http_client: reqwest::Client,
@@ -168,27 +257,21 @@ pub struct AuthManager {
 impl AuthManager {
     /// Construct a new `AuthManager` from `ProxyConfig`.
     pub fn new(config: ProxyConfig) -> Result<Self, ProxyError> {
-        let http_client =
-            build_http_client(config.timeout, config.enable_system_trust_store, true)?;
-        let no_redirect_http_client =
-            build_http_client(config.timeout, config.enable_system_trust_store, false)?;
+        let http_client = build_http_client(config.timeout, &config, true)?;
+        let no_redirect_http_client = build_http_client(config.timeout, &config, false)?;
 
-        let oidc_manager = if config.oidc_enabled {
-            let oidc_cfg = oidc::OidcConfig::from_env()?;
-            Some(oidc::OidcManager::new(
+        let oidc_config = match oidc::OidcConfig::from_env() {
+            Ok(config) => Some(config),
+            Err(err) if uses_oidc(&config, saved_auth_mechanism(&config)) => return Err(err),
+            Err(_) => None,
+        };
+        let oidc_manager = oidc_config.map(|oidc_cfg| {
+            oidc::OidcManager::new(
                 oidc_cfg,
                 no_redirect_http_client.clone(),
                 config.user_agent.clone(),
-            ))
-        } else {
-            oidc::OidcConfig::from_env().ok().map(|oidc_cfg| {
-                oidc::OidcManager::new(
-                    oidc_cfg,
-                    no_redirect_http_client.clone(),
-                    config.user_agent.clone(),
-                )
-            })
-        };
+            )
+        });
 
         Ok(Self {
             inner: Arc::new(AuthManagerInner {
@@ -200,9 +283,14 @@ impl AuthManager {
         })
     }
 
-    /// Resolve a credential for an outbound request to `target_url` following Mistral Vibe
-    /// precedence:
-    /// 1. Forced OIDC (`config.oidc_enabled`)
+    /// Whether the CLI's default login should use OIDC.
+    pub fn uses_oidc(&self) -> bool {
+        let cfg = &self.inner.config;
+        uses_oidc(cfg, saved_auth_mechanism(cfg))
+    }
+
+    /// Resolve a credential for an outbound request to `target_url` in this order:
+    /// 1. Explicit OIDC override or Vibe's saved mechanism (then the OIDC rollout default)
     /// 2. Explicit CLI API key (`config.explicit_api_key`)
     /// 3. Process env (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
     /// 4. Custom `config.env_file` (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
@@ -231,8 +319,8 @@ impl AuthManager {
     {
         let cfg = &self.inner.config;
 
-        // 1. Forced OIDC mode.
-        if cfg.oidc_enabled {
+        let saved = saved_auth_mechanism(cfg);
+        if uses_oidc(cfg, saved) {
             return self.resolve_oidc(target_url).await;
         }
 
@@ -319,8 +407,8 @@ impl AuthManager {
             }
         }
 
-        // 8. Existing OIDC session in OS keyring.
-        if let Ok(Some(_)) = keyring::get_oidc_tokens_json().await {
+        // 8. Legacy OIDC fallback only when no mechanism was saved.
+        if saved.is_none() && matches!(keyring::get_oidc_tokens_json().await, Ok(Some(_))) {
             return self.resolve_oidc(target_url).await;
         }
 
@@ -378,6 +466,7 @@ impl AuthManager {
 
         let api_key = client.authenticate(open_browser, on_url).await?;
         let storage_description = self.persist_api_key(&api_key, None).await?;
+        self.save_auth_mechanism(AuthMechanism::ApiKey);
         let whoami = self
             .best_effort_whoami(&make_api_key_credential(
                 &api_key,
@@ -410,6 +499,9 @@ impl AuthManager {
         }
 
         let storage_description = self.persist_api_key(trimmed, save_to_env_file).await?;
+        if save_to_env_file.is_none() {
+            self.save_auth_mechanism(AuthMechanism::ApiKey);
+        }
         let whoami = self
             .best_effort_whoami(&make_api_key_credential(trimmed, CredentialSource::CliFlag))
             .await;
@@ -429,6 +521,7 @@ impl AuthManager {
     ) -> Result<LoginOutcome, ProxyError> {
         let oidc_mgr = self.oidc_manager()?;
         let tokens = oidc_mgr.login(open_browser, on_url).await?;
+        self.save_auth_mechanism(AuthMechanism::Oidc);
         let cred = tokens.to_resolved_credential();
         let whoami = self.best_effort_whoami(&cred).await;
 
@@ -465,7 +558,29 @@ impl AuthManager {
             let _ = dotenv::remove_dotenv_var(&vibe_env, var)?;
         }
 
+        let path = auth_mechanism_path(&self.inner.config);
+        if let Some(err) = std::fs::remove_file(&path)
+            .err()
+            .filter(|err| err.kind() != std::io::ErrorKind::NotFound)
+        {
+            tracing::warn!(%err, path = %path.display(), "Could not clear saved Vibe auth mechanism");
+        }
         Ok(())
+    }
+
+    fn save_auth_mechanism(&self, mechanism: AuthMechanism) {
+        let path = auth_mechanism_path(&self.inner.config);
+        let payload = match mechanism {
+            AuthMechanism::ApiKey => {
+                "{\"version\":1,\"mechanism\":\"api_key\",\"source\":\"explicit\"}\n"
+            }
+            AuthMechanism::Oidc => {
+                "{\"version\":1,\"mechanism\":\"oidc\",\"source\":\"explicit\"}\n"
+            }
+        };
+        if let Err(err) = dotenv::write_private_file(&path, payload) {
+            tracing::warn!(%err, "Could not save Vibe auth mechanism");
+        }
     }
 
     fn oidc_manager(&self) -> Result<&oidc::OidcManager, ProxyError> {
@@ -476,7 +591,10 @@ impl AuthManager {
         })
     }
 
-    async fn resolve_oidc(&self, target_url: &str) -> Result<ResolvedCredential, ProxyError> {
+    pub(crate) async fn resolve_oidc(
+        &self,
+        target_url: &str,
+    ) -> Result<ResolvedCredential, ProxyError> {
         let oidc_mgr = self.oidc_manager()?;
         oidc_mgr.resolve(target_url).await
     }
@@ -545,7 +663,10 @@ impl AuthManager {
     }
 }
 
-pub(crate) fn make_api_key_credential(api_key: &str, source: CredentialSource) -> ResolvedCredential {
+pub(crate) fn make_api_key_credential(
+    api_key: &str,
+    source: CredentialSource,
+) -> ResolvedCredential {
     let revision = credential_revision(CredentialKind::ApiKey, api_key, &[]);
     ResolvedCredential {
         kind: CredentialKind::ApiKey,
@@ -573,12 +694,60 @@ fn read_api_key_from_dotenv(path: &Path) -> Option<(String, String)> {
 pub(crate) async fn test_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     use std::sync::OnceLock;
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    #[test]
+    fn client_identity_loads_vibe_pem_layouts() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mtls");
+        let cert = dir.join("client-cert.pem");
+        let identity = |key_file: Option<PathBuf>, key_password: Option<&str>| {
+            load_client_identity(&ClientCertificate {
+                cert_file: cert.clone(),
+                key_file,
+                key_password: key_password.map(str::to_owned),
+            })
+        };
+        let build = |identity| {
+            reqwest::Client::builder()
+                .use_rustls_tls()
+                .identity(identity)
+                .build()
+                .unwrap();
+        };
+
+        build(identity(Some(dir.join("client-key.pem")), None).unwrap());
+        build(
+            identity(
+                Some(dir.join("client-key.enc.pem")),
+                Some("test-passphrase"),
+            )
+            .unwrap(),
+        );
+        assert!(identity(Some(dir.join("client-key.enc.pem")), Some("wrong")).is_err());
+
+        let combined = tempfile::NamedTempFile::new().unwrap();
+        let pem = [
+            std::fs::read(&cert).unwrap(),
+            std::fs::read(dir.join("client-key.pem")).unwrap(),
+        ]
+        .concat();
+        std::fs::write(combined.path(), pem).unwrap();
+        build(
+            load_client_identity(&ClientCertificate {
+                cert_file: combined.path().to_owned(),
+                key_file: None,
+                key_password: None,
+            })
+            .unwrap(),
+        );
+    }
 
     use super::*;
 
@@ -598,6 +767,29 @@ mod tests {
         assert!(!dbg.contains("sk-super-secret-token"));
         assert!(dbg.contains("[REDACTED]"));
         assert_eq!(cred.revision.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn saved_api_key_mechanism_beats_oidc_rollout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth_mechanism.json"),
+            r#"{"version":1,"mechanism":"api_key","source":"explicit"}"#,
+        )
+        .unwrap();
+        let mut cfg = test_config(dir.path().to_owned());
+        cfg.oidc_enabled = true;
+        let mgr = AuthManager::new(cfg).unwrap();
+        let resolved = mgr
+            .resolve_with_overrides(
+                "https://api.mistral.ai/v1/chat/completions",
+                |key| (key == "MISTRAL_API_KEY").then(|| "env-key".to_owned()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.kind, CredentialKind::ApiKey);
+        assert_eq!(resolved.bearer_token, "env-key");
     }
 
     #[tokio::test]
@@ -767,7 +959,10 @@ mod tests {
         cfg.timeout = Duration::from_millis(200);
 
         let mgr = AuthManager::new(cfg).expect("mgr");
-        let outcome = mgr.login_api_key("sk-test-fallback", None).await.expect("login");
+        let outcome = mgr
+            .login_api_key("sk-test-fallback", None)
+            .await
+            .expect("login");
         assert_eq!(outcome.kind, CredentialKind::ApiKey);
         assert!(outcome.storage_description.contains(".env"));
         assert_eq!(
@@ -775,7 +970,15 @@ mod tests {
             Some("sk-test-fallback")
         );
 
+        let mechanism_file = vibe_home.join("auth_mechanism.json");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&mechanism_file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"version": 1, "mechanism": "api_key", "source": "explicit"})
+        );
         mgr.logout().await.expect("logout");
+        assert!(!mechanism_file.exists());
         assert_eq!(
             dotenv::read_dotenv_var(&vibe_home.join(".env"), "MISTRAL_API_KEY"),
             None

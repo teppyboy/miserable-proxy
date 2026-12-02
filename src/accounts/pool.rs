@@ -54,7 +54,8 @@ pub struct AccountMetrics {
 impl AccountMetrics {
     /// Whether this account is currently in a cooldown window.
     pub fn is_in_cooldown(&self) -> bool {
-        self.cooldown_until.is_some_and(|until| until > Instant::now())
+        self.cooldown_until
+            .is_some_and(|until| until > Instant::now())
     }
 
     /// Remaining cooldown seconds (0 if not cooling down).
@@ -174,7 +175,10 @@ impl fmt::Debug for SelectedAccount {
             .field("id", &self.id)
             .field("label", &self.label)
             .field("auth", &self.auth)
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("api_base", &self.api_base)
             .field("console_base_url", &self.console_base_url)
             .finish()
@@ -202,7 +206,10 @@ impl fmt::Debug for NewAccountInput {
         f.debug_struct("NewAccountInput")
             .field("label", &self.label)
             .field("api_key", &"[REDACTED]")
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("api_base", &self.api_base)
             .field("console_base_url", &self.console_base_url)
             .field("priority", &self.priority)
@@ -234,7 +241,10 @@ impl fmt::Debug for UpdateAccountInput {
         f.debug_struct("UpdateAccountInput")
             .field("label", &self.label)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("proxy_url", &self.proxy_url.as_deref().map(redact_proxy_url))
+            .field(
+                "proxy_url",
+                &self.proxy_url.as_deref().map(redact_proxy_url),
+            )
             .field("api_base", &self.api_base)
             .field("console_base_url", &self.console_base_url)
             .field("priority", &self.priority)
@@ -304,9 +314,7 @@ impl AccountPool {
             .as_ref()
             .map_or(RoutingStrategy::default(), |s| s.routing_strategy);
 
-        let mut records: Vec<AccountRecord> = stored
-            .map(|s| s.accounts)
-            .unwrap_or_default();
+        let mut records: Vec<AccountRecord> = stored.map(|s| s.accounts).unwrap_or_default();
 
         if records.is_empty() {
             records = seed_ephemeral_accounts(&config, &auth).await;
@@ -727,11 +735,8 @@ impl AccountPool {
             return Ok(vec![entry_to_selected(entry)]);
         }
 
-        let enabled: Vec<&AccountEntry> = guard
-            .entries
-            .iter()
-            .filter(|e| e.record.enabled)
-            .collect();
+        let enabled: Vec<&AccountEntry> =
+            guard.entries.iter().filter(|e| e.record.enabled).collect();
 
         if enabled.is_empty() {
             return Err(ProxyError::AuthRequired(
@@ -753,7 +758,11 @@ impl AccountPool {
                 continue;
             }
             if entry.metrics.auth_failed {
-                if entry.metrics.cooldown_until.is_none_or(|until| now >= until) {
+                if entry
+                    .metrics
+                    .cooldown_until
+                    .is_none_or(|until| now >= until)
+                {
                     expired_auth_failed.push(entry);
                 }
                 continue;
@@ -795,14 +804,8 @@ impl AccountPool {
                 }
                 RoutingStrategy::LeastUsed => {
                     eligible.sort_by(|a, b| {
-                        let a_total = a
-                            .metrics
-                            .requests_ok
-                            .saturating_add(a.metrics.requests_err);
-                        let b_total = b
-                            .metrics
-                            .requests_ok
-                            .saturating_add(b.metrics.requests_err);
+                        let a_total = a.metrics.requests_ok.saturating_add(a.metrics.requests_err);
+                        let b_total = b.metrics.requests_ok.saturating_add(b.metrics.requests_err);
                         a_total
                             .cmp(&b_total)
                             .then_with(|| a.record.priority.cmp(&b.record.priority))
@@ -861,11 +864,10 @@ impl AccountPool {
         target_url: &str,
     ) -> Result<ResolvedCredential, ProxyError> {
         match &selected.auth {
-            AccountAuth::ApiKey { api_key } => Ok(make_api_key_credential(
-                api_key,
-                CredentialSource::CliFlag,
-            )),
-            AccountAuth::OidcSession => self.auth.resolve(target_url).await,
+            AccountAuth::ApiKey { api_key } => {
+                Ok(make_api_key_credential(api_key, CredentialSource::CliFlag))
+            }
+            AccountAuth::OidcSession => self.auth.resolve_oidc(target_url).await,
         }
     }
 
@@ -893,10 +895,7 @@ impl AccountPool {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.entries.iter_mut().find(|e| e.record.id == account_id) {
             entry.metrics.requests_ok = entry.metrics.requests_ok.saturating_add(1);
-            entry.metrics.prompt_tokens = entry
-                .metrics
-                .prompt_tokens
-                .saturating_add(prompt_tokens);
+            entry.metrics.prompt_tokens = entry.metrics.prompt_tokens.saturating_add(prompt_tokens);
             entry.metrics.completion_tokens = entry
                 .metrics
                 .completion_tokens
@@ -918,10 +917,7 @@ impl AccountPool {
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.entries.iter_mut().find(|e| e.record.id == account_id) {
-            entry.metrics.prompt_tokens = entry
-                .metrics
-                .prompt_tokens
-                .saturating_add(prompt_tokens);
+            entry.metrics.prompt_tokens = entry.metrics.prompt_tokens.saturating_add(prompt_tokens);
             entry.metrics.completion_tokens = entry
                 .metrics
                 .completion_tokens
@@ -1001,7 +997,7 @@ impl AccountPool {
 
         let client = build_http_client_with_proxy(
             self.config.timeout,
-            self.config.enable_system_trust_store,
+            &self.config,
             follow_redirects,
             proxy_url,
         )?;
@@ -1069,15 +1065,19 @@ impl AccountPool {
                     account,
                 });
             }
-            Ok(Err(ProxyError::UpstreamAuth { status, message })) => {
+            Ok(Err(
+                ProxyError::UpstreamAuth { status, message }
+                | ProxyError::UpstreamHttp {
+                    status: status @ 403,
+                    message,
+                    ..
+                },
+            )) => {
                 let latency_ms = started.elapsed().as_millis() as u64;
-                self.record_failure(
-                    &selected.id,
-                    Some(status),
-                    None,
-                    status == 401,
-                    message.clone(),
-                );
+                // A refused account-context read does not invalidate the credential.
+                if status == 401 {
+                    self.record_failure(&selected.id, Some(status), None, true, message.clone());
+                }
                 let account = self
                     .get_summary(&selected.id)
                     .ok_or_else(|| ProxyError::NotFound(format!("Account `{id}` not found")))?;
@@ -1654,7 +1654,9 @@ mod tests {
             .expect("add");
 
         // Warm client cache for this proxy.
-        let _ = pool.http_client_for(Some(real_proxy), true).expect("client");
+        let _ = pool
+            .http_client_for(Some(real_proxy), true)
+            .expect("client");
         assert!(pool
             .client_cache
             .read()
@@ -1700,7 +1702,10 @@ mod tests {
             .expect("add");
 
         pool.record_failure(&a.id, Some(401), None, true, "unauthorized".to_owned());
-        assert_eq!(pool.get_summary(&a.id).expect("summary").health, "auth_error");
+        assert_eq!(
+            pool.get_summary(&a.id).expect("summary").health,
+            "auth_error"
+        );
         // While active cooldown has not expired, selection returns AuthFailed.
         assert!(matches!(
             pool.select_candidates(None),

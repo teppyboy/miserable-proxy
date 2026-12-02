@@ -67,7 +67,9 @@ pub fn validate_sign_in_url(
     }
 
     let expected = Url::parse(expected_base).map_err(|err| {
-        ProxyError::Config(format!("Invalid expected sign-in base URL `{expected_base}`: {err}"))
+        ProxyError::Config(format!(
+            "Invalid expected sign-in base URL `{expected_base}`: {err}"
+        ))
     })?;
     let expected_host = expected
         .host_str()
@@ -97,9 +99,7 @@ pub fn validate_sign_in_url(
     let returned_host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| {
-            ProxyError::AuthFailed("Sign-in URL rejected: missing host".to_owned())
-        })?;
+        .ok_or_else(|| ProxyError::AuthFailed("Sign-in URL rejected: missing host".to_owned()))?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ProxyError::AuthFailed(
@@ -145,9 +145,9 @@ pub fn validate_sign_in_url(
             )));
         }
 
-        parsed
-            .set_scheme(expected.scheme())
-            .map_err(|_| ProxyError::AuthFailed("Failed to rewrite sign-in URL scheme".to_owned()))?;
+        parsed.set_scheme(expected.scheme()).map_err(|_| {
+            ProxyError::AuthFailed("Failed to rewrite sign-in URL scheme".to_owned())
+        })?;
         parsed
             .set_host(Some(expected_host))
             .map_err(|_| ProxyError::AuthFailed("Failed to rewrite sign-in URL host".to_owned()))?;
@@ -357,9 +357,8 @@ impl BrowserSignInClient {
             )));
         }
 
-        serde_json::from_str::<PollResult>(&body).map_err(|err| {
-            ProxyError::AuthFailed(format!("Invalid sign-in poll response: {err}"))
-        })
+        serde_json::from_str::<PollResult>(&body)
+            .map_err(|err| ProxyError::AuthFailed(format!("Invalid sign-in poll response: {err}")))
     }
 
     /// Exchange a completed sign-in process for a Mistral API key.
@@ -383,9 +382,7 @@ impl BrowserSignInClient {
             .send()
             .await
             .map_err(|err| {
-                ProxyError::UpstreamTransport(format!(
-                    "Failed to exchange sign-in token: {err}"
-                ))
+                ProxyError::UpstreamTransport(format!("Failed to exchange sign-in token: {err}"))
             })?;
 
         let status = resp.status();
@@ -393,7 +390,9 @@ impl BrowserSignInClient {
             ProxyError::UpstreamTransport(format!("Failed to read exchange response: {err}"))
         })?;
 
-        if status == reqwest::StatusCode::FORBIDDEN && has_error_code(&body, INELIGIBLE_WORKSPACE_ERROR_CODE) {
+        if status == reqwest::StatusCode::FORBIDDEN
+            && has_error_code(&body, INELIGIBLE_WORKSPACE_ERROR_CODE)
+        {
             return Err(ProxyError::AuthFailed(
                 "Your current workspace can't be used for Mistral Vibe. Please switch to an eligible workspace or contact your organization administrator.".to_owned(),
             ));
@@ -659,7 +658,7 @@ mod tests {
         let client = BrowserSignInClient::new(
             reqwest::Client::new(),
             &base,
-            "mistral-client-python/Mistral-Vibe/3.1.5",
+            crate::config::mistral_vibe_user_agent(),
             false,
         );
 

@@ -265,7 +265,7 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
         &state.overview.version
     };
     let vibe_ver = if state.overview.vibe_version.is_empty() {
-        "3.1.5"
+        "—"
     } else {
         &state.overview.vibe_version
     };

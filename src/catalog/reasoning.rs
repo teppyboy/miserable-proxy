@@ -207,7 +207,20 @@ mod tests {
             Some("high")
         );
 
+        let glm_flash_eu = find_known_model("mistral/zai-glm-5-3-flash-eu").unwrap();
+        assert_eq!(glm_flash_eu.id, "zai-glm-5-3-flash-eu");
+        assert_eq!(glm_flash_eu.context_window, 1_048_576);
+        assert!(glm_flash_eu.supports_vision);
+        assert_eq!(
+            resolve_mistral_reasoning_effort(Some(&glm_flash_eu), Some("off")).as_deref(),
+            Some("low")
+        );
+
         let ds = find_known_model("deepseek-v4-1-flash-1017");
+        assert_eq!(
+            resolve_mistral_reasoning_effort(ds.as_ref(), Some("xhigh")).as_deref(),
+            Some("xhigh")
+        );
         assert_eq!(
             resolve_mistral_reasoning_effort(ds.as_ref(), Some("off")).as_deref(),
             Some("none")

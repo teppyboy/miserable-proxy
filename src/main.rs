@@ -432,9 +432,7 @@ async fn main() -> Result<()> {
     if let Some(console_url) = cli.console_url {
         config.console_base_url = console_url.trim_end_matches('/').to_owned();
     }
-    if cli.oidc {
-        config.oidc_enabled = true;
-    }
+    config.force_oidc = cli.oidc;
 
     match cli.command {
         Command::Serve(args) => cmd_serve(config, args).await,
@@ -454,8 +452,8 @@ fn init_tracing(verbose: bool) {
     } else {
         "miserable_proxy=info,tower_http=info"
     };
-    let env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(default_filter));
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_filter));
     fmt().with_env_filter(env_filter).with_target(false).init();
 }
 
@@ -543,10 +541,8 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
                 {
                     let plan = format_plan(&info);
                     tracing::info!(plan = %plan, "verified Mistral Vibe account via /whoami");
-                    if let Some(tenant_api) = info
-                        .api_base_url
-                        .as_deref()
-                        .and_then(sanitize_tenant_url)
+                    if let Some(tenant_api) =
+                        info.api_base_url.as_deref().and_then(sanitize_tenant_url)
                     {
                         let resolved_base = format!("{tenant_api}/v1");
                         if resolved_base != config.api_base {
@@ -580,7 +576,7 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
 
     let http = miserable_proxy::auth::build_http_client(
         Duration::from_secs(15),
-        config.enable_system_trust_store,
+        &config,
         true,
     )?;
     let catalog = Arc::new(ModelCatalog::new(config.clone(), http)?);
@@ -631,11 +627,10 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
 }
 
 async fn cmd_login(config: ProxyConfig, args: LoginArgs) -> Result<()> {
-    let oidc_enabled = config.oidc_enabled;
     let auth = AuthManager::new(config)?;
     let outcome = if let Some(key) = args.set_api_key {
         auth.login_api_key(&key, args.save_env.as_deref()).await?
-    } else if args.oidc_login || oidc_enabled {
+    } else if args.oidc_login || (!args.browser && auth.uses_oidc()) {
         auth.login_oidc(!args.no_browser, |url| {
             println!("Open this URL in your browser to sign in with Mistral OIDC:\n  {url}");
         })
@@ -726,7 +721,7 @@ async fn cmd_models(config: ProxyConfig, args: ModelsArgs) -> Result<()> {
     let auth = AuthManager::new(config.clone())?;
     let http = miserable_proxy::auth::build_http_client(
         Duration::from_secs(15),
-        config.enable_system_trust_store,
+        &config,
         true,
     )?;
     let catalog = ModelCatalog::new(config.clone(), http)?;
@@ -776,7 +771,7 @@ async fn cmd_pi_config(config: ProxyConfig, args: PiConfigArgs) -> Result<()> {
     let auth = AuthManager::new(config.clone())?;
     let http = miserable_proxy::auth::build_http_client(
         Duration::from_secs(15),
-        config.enable_system_trust_store,
+        &config,
         true,
     )?;
     let catalog = ModelCatalog::new(config.clone(), http)?;
@@ -1140,13 +1135,9 @@ mod tests {
         assert!(!dbg_set_proxy.contains("SetProxySecret7"));
         assert!(dbg_set_proxy.contains("http://bob:***@127.0.0.1:8080"));
 
-        let cli_ui = Cli::try_parse_from([
-            "miserable-proxy",
-            "ui",
-            "--proxy-api-key",
-            "sk-ui-secret-8",
-        ])
-        .expect("parse ui");
+        let cli_ui =
+            Cli::try_parse_from(["miserable-proxy", "ui", "--proxy-api-key", "sk-ui-secret-8"])
+                .expect("parse ui");
         let dbg_ui = format!("{cli_ui:?}");
         assert!(!dbg_ui.contains("sk-ui-secret-8"));
         assert!(dbg_ui.contains("[REDACTED]"));

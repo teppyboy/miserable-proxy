@@ -28,7 +28,7 @@ use crate::protocol::{
     translate_resp::{translate_non_streaming_response, StreamTranslator},
 };
 use crate::server::admin::BrowserLoginSession;
-use crate::upstream::MistralUpstreamClient;
+use crate::upstream::{compute_retry_delay, is_retryable_status, MistralUpstreamClient};
 
 const CATALOG_REFRESH_TTL: Duration = Duration::from_secs(600);
 
@@ -175,7 +175,12 @@ pub async fn refresh_catalog_now(state: &AppState) -> bool {
                 headers.extend(cred.extra_headers);
                 match state
                     .catalog
-                    .refresh_with_client_strict(&client, api_base, &state.config.user_agent, &headers)
+                    .refresh_with_client_strict(
+                        &client,
+                        api_base,
+                        &state.config.user_agent,
+                        &headers,
+                    )
                     .await
                 {
                     Ok(_) => return true,
@@ -292,8 +297,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     payload: Result<Json<OpenAiChatRequest>, JsonRejection>,
 ) -> Result<Response, ProxyError> {
-    let Json(mut req) =
-        payload.map_err(|rej| ProxyError::InvalidRequest(rej.body_text()))?;
+    let Json(mut req) = payload.map_err(|rej| ProxyError::InvalidRequest(rej.body_text()))?;
     ensure_catalog_fresh(&state).await;
 
     let runtime = state.current_runtime_settings();
@@ -375,25 +379,79 @@ async fn handle_streaming(
     translated: crate::protocol::translate_req::TranslatedRequest,
     requested_account: Option<&str>,
 ) -> Result<Response, ProxyError> {
-    let upstream_stream = state
-        .upstream
-        .chat_completions_stream_for_account(
+    let open_stream = || {
+        state.upstream.chat_completions_stream_for_account(
             &translated.payload,
             translated.affinity_id.as_deref(),
             requested_account,
         )
-        .await?;
+    };
+    let started = Instant::now();
+    let budget = state.config.retry_max_elapsed;
+    let mut attempt = 0u32;
+    let mut upstream_stream = open_stream().await?;
+    // shortcut: retry only in a short prelude; replay later only if clients can reset an SSE response.
+    let prelude_deadline = tokio::time::Instant::now() + budget.min(Duration::from_secs(5));
+
+    // Retry only before committing output or the upstream attempt's response headers.
+    let (mut translator, first_chunks) = 'attempt: loop {
+        let mut translator = StreamTranslator::new(
+            translated.requested_model.clone(),
+            translated.tool_id_map.clone(),
+        );
+        while let Ok(Some(frame)) =
+            tokio::time::timeout_at(prelude_deadline, upstream_stream.frames.next()).await
+        {
+            match frame.and_then(|raw| translator.translate_chunk(&raw)) {
+                Ok(chunks) if chunks.is_empty() => continue,
+                Ok(chunks) => break 'attempt (translator, chunks),
+                Err(mut err @ ProxyError::UpstreamHttp { status, .. }) => {
+                    if let ProxyError::UpstreamHttp { correlation_id, .. } = &mut err {
+                        *correlation_id = upstream_stream.correlation_id.clone();
+                    }
+                    if !StatusCode::from_u16(status).is_ok_and(is_retryable_status) {
+                        return Err(err);
+                    }
+                    attempt = attempt.saturating_add(1);
+                    let Some(delay) = compute_retry_delay(attempt, None, budget, started.elapsed())
+                        .filter(|delay| {
+                            *delay
+                                < prelude_deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                        })
+                    else {
+                        return Err(err);
+                    };
+                    tokio::time::sleep(delay).await;
+                    upstream_stream = tokio::time::timeout_at(prelude_deadline, open_stream())
+                        .await
+                        .map_err(|_| err)??;
+                    continue 'attempt;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        break (translator, Vec::new());
+    };
 
     let correlation_id = upstream_stream.correlation_id;
     let account_id = upstream_stream.account_id;
     let account_id_for_stream = account_id.clone();
     let accounts_pool = Arc::clone(&state.accounts);
     let mut frames = upstream_stream.frames;
-    let mut translator = StreamTranslator::new(translated.requested_model, translated.tool_id_map);
 
     let sse_stream = async_stream::stream! {
         let mut had_error = false;
         let mut observed_usage: Option<(u64, u64)> = None;
+
+        for chunk in first_chunks {
+            if let Some(u) = &chunk.usage {
+                observed_usage = Some((u.prompt_tokens, u.completion_tokens));
+            }
+            if let Ok(data) = serde_json::to_string(&chunk) {
+                yield Ok::<Event, Infallible>(Event::default().data(data));
+            }
+        }
 
         while let Some(item) = frames.next().await {
             match item {

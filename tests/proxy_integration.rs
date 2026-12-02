@@ -64,6 +64,7 @@ impl CredentialProvider for StaticCreds {
 struct MockUpstreamState {
     captured_requests: Mutex<Vec<(HeaderMap, Value)>>,
     fail_first_n_429: AtomicUsize,
+    fail_stream_once: AtomicUsize,
 }
 
 /// Strict Mistral validator mirroring real `api.mistral.ai` Pydantic `extra="forbid"` rules.
@@ -129,11 +130,7 @@ fn validate_strict_mistral_request(body: &Value) -> Result<(), (StatusCode, Valu
 
     if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
         for tool in tools {
-            if tool
-                .get("function")
-                .and_then(|f| f.get("strict"))
-                .is_some()
-            {
+            if tool.get("function").and_then(|f| f.get("strict")).is_some() {
                 return Err((
                     StatusCode::UNPROCESSABLE_ENTITY,
                     json!({"detail": "function.strict forbidden"}),
@@ -344,7 +341,18 @@ async fn mock_chat_completions(
 
     // Streaming SSE response exercising mixed thinking+text chunks, empty thinking close,
     // and tool_calls + usage on the final chunk (mirroring live Mistral API probes).
-    let sse_body = if has_tools && !has_tool_result {
+    let failure = state.fail_stream_once.swap(0, Ordering::SeqCst);
+    let sse_body = if failure == 1 {
+        concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"temporarily unavailable\",\"raw_status_code\":503}}\n\n",
+        )
+    } else if failure == 2 {
+        concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial answer\"}}]}\n\n",
+            "data: {\"error\":{\"message\":\"temporarily unavailable\",\"raw_status_code\":503}}\n\n",
+        )
+    } else if has_tools && !has_tool_result {
         concat!(
             "data: {\"id\":\"cmpl_s1\",\"object\":\"chat.completion.chunk\",\"created\":1795810840,\"model\":\"mistral-large-4-0\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
             "data: {\"id\":\"cmpl_s1\",\"object\":\"chat.completion.chunk\",\"created\":1795810840,\"model\":\"mistral-large-4-0\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"Need to read file.\"}],\"closed\":true}]},\"finish_reason\":null}]}\n\n",
@@ -386,10 +394,7 @@ async fn start_mock_upstream() -> (String, Arc<MockUpstreamState>) {
     (format!("http://{addr}/v1"), state)
 }
 
-async fn build_test_proxy(
-    upstream_base: String,
-    proxy_api_key: Option<String>,
-) -> Router {
+async fn build_test_proxy(upstream_base: String, proxy_api_key: Option<String>) -> Router {
     let mut cfg = ProxyConfig::load_default();
     cfg.api_base = upstream_base;
     cfg.explicit_api_key = Some("test-mistral-key".to_owned());
@@ -461,6 +466,38 @@ async fn health_and_models_and_bearer_auth_work() {
         .collect();
     assert!(ids.contains(&"mistral-large-4-0"));
     assert!(ids.contains(&"mistral-medium-latest"));
+}
+
+#[tokio::test]
+async fn retries_transient_mistral_stream_error_only_before_client_output() {
+    for (failure, attempts) in [(1, 2), (2, 1)] {
+        let (upstream_url, mock) = start_mock_upstream().await;
+        mock.fail_stream_once.store(failure, Ordering::SeqCst);
+        let app = build_test_proxy(upstream_url, None).await;
+        let request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"mistral-large-4-0","stream":true,"messages":[{"role":"user","content":"Hi"}]}"#))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        assert_eq!(
+            mock.captured_requests.lock().await.len(),
+            attempts,
+            "{text}"
+        );
+        assert!(text.contains("[DONE]"));
+        if failure == 1 {
+            assert!(text.contains("Answer: 42"));
+            assert!(!text.contains("temporarily unavailable"));
+        } else {
+            assert!(text.contains("partial answer"));
+            assert!(text.contains("temporarily unavailable"));
+            assert!(!text.contains("Answer: 42"));
+        }
+    }
 }
 
 #[tokio::test]
@@ -554,7 +591,7 @@ async fn streaming_mixed_thinking_and_text_and_strict_sanitization_work() {
     let (hdrs, payload) = &captured[0];
     assert_eq!(
         hdrs.get("user-agent").and_then(|v| v.to_str().ok()),
-        Some("mistral-client-python/Mistral-Vibe/3.1.5")
+        Some("mistral-client-python/Mistral-Vibe/3.2.0")
     );
     assert_eq!(
         hdrs.get("x-affinity").and_then(|v| v.to_str().ok()),

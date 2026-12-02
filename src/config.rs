@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// Mistral Vibe version emulated in `User-Agent` and metadata.
-pub const VIBE_VERSION: &str = "3.1.5";
+pub const VIBE_VERSION: &str = "3.2.0";
 
 /// Default Mistral API base URL (`vibe/core/config/_defaults.py`).
 pub const DEFAULT_MISTRAL_API_BASE: &str = "https://api.mistral.ai/v1";
@@ -40,6 +40,24 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 300;
 /// Default maximum total retry elapsed time (`DEFAULT_API_RETRY_MAX_ELAPSED_TIME = 300.0`).
 pub const DEFAULT_RETRY_MAX_ELAPSED_SECS: u64 = 300;
 
+/// PEM client certificate presented to HTTPS servers that request mTLS.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct ClientCertificate {
+    pub cert_file: PathBuf,
+    pub key_file: Option<PathBuf>,
+    pub key_password: Option<String>,
+}
+
+impl fmt::Debug for ClientCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientCertificate")
+            .field("cert_file", &self.cert_file)
+            .field("key_file", &self.key_file)
+            .field("key_password", &self.key_password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
 /// Runtime configuration for the proxy server and CLI commands.
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -63,8 +81,10 @@ pub struct ProxyConfig {
     pub ui_dir: Option<PathBuf>,
     /// Optional explicit path for Pi `models.json` writes via `/api/admin/pi-config/write`.
     pub pi_models_path: Option<PathBuf>,
-    /// Whether to force OIDC auth mode (`VIBE_CLI_OIDC_ENABLED=1`).
+    /// OIDC rollout default when Vibe has not saved an auth mechanism.
     pub oidc_enabled: bool,
+    /// Whether `--oidc` overrides Vibe's saved auth mechanism.
+    pub force_oidc: bool,
     /// Overall HTTP request timeout.
     pub timeout: Duration,
     /// Per-chunk SSE stream idle timeout (`None` disables).
@@ -75,6 +95,8 @@ pub struct ProxyConfig {
     pub normalize_tool_call_ids: bool,
     /// Whether to raise a reasoning request's `max_tokens` to the model's max output tokens.
     pub min_reasoning_max_tokens: bool,
+    /// Seed and resolve offline model defaults when they are not listed upstream.
+    pub enable_builtin_models: bool,
     /// Optional model override applied when requests omit or match a placeholder model.
     pub default_model: Option<String>,
     /// Extra headers appended to upstream Mistral requests.
@@ -83,6 +105,8 @@ pub struct ProxyConfig {
     pub user_agent: String,
     /// Whether to use the OS trust store in addition to bundled Mozilla roots.
     pub enable_system_trust_store: bool,
+    /// Optional Vibe mTLS client certificate.
+    pub client_certificate: Option<ClientCertificate>,
     /// Optional override for `browser_auth_allow_origin_rewrite` (split-horizon console).
     pub allow_origin_rewrite: bool,
     /// When true, do not replace `api_base` from `/api/vibe/whoami`.
@@ -109,14 +133,17 @@ impl fmt::Debug for ProxyConfig {
             .field("ui_dir", &self.ui_dir)
             .field("pi_models_path", &self.pi_models_path)
             .field("oidc_enabled", &self.oidc_enabled)
+            .field("force_oidc", &self.force_oidc)
             .field("timeout", &self.timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
             .field("retry_max_elapsed", &self.retry_max_elapsed)
             .field("normalize_tool_call_ids", &self.normalize_tool_call_ids)
             .field("min_reasoning_max_tokens", &self.min_reasoning_max_tokens)
+            .field("enable_builtin_models", &self.enable_builtin_models)
             .field("default_model", &self.default_model)
             .field("user_agent", &self.user_agent)
             .field("enable_system_trust_store", &self.enable_system_trust_store)
+            .field("client_certificate", &self.client_certificate)
             .field("allow_origin_rewrite", &self.allow_origin_rewrite)
             .field("preserve_api_base", &self.preserve_api_base)
             .finish()
@@ -136,6 +163,10 @@ impl ProxyConfig {
         let mut allow_origin_rewrite = false;
         let mut preserve_api_base = false;
         let mut enable_system_trust_store = false;
+        let mut enable_builtin_models = true;
+        let mut client_cert = None;
+        let mut client_key = None;
+        let mut client_key_passphrase = None;
 
         if let Some(cfg) = vibe_toml {
             if let Some(url) = cfg.console_base_url.filter(|s| !s.trim().is_empty()) {
@@ -147,6 +178,10 @@ impl ProxyConfig {
             if let Some(flag) = cfg.enable_system_trust_store {
                 enable_system_trust_store = flag;
             }
+            enable_builtin_models = cfg.enable_builtin_models.unwrap_or(true);
+            client_cert = cfg.client_cert;
+            client_key = cfg.client_key;
+            client_key_passphrase = cfg.client_key_passphrase;
             if let Some(provider) = cfg
                 .providers
                 .into_iter()
@@ -155,7 +190,9 @@ impl ProxyConfig {
                 if let Some(base) = provider.api_base.filter(|s| !s.trim().is_empty()) {
                     api_base = base;
                 }
-                if let Some(burl) = provider.browser_auth_base_url.filter(|s| !s.trim().is_empty())
+                if let Some(burl) = provider
+                    .browser_auth_base_url
+                    .filter(|s| !s.trim().is_empty())
                 {
                     console_base_url = burl;
                 }
@@ -182,6 +219,12 @@ impl ProxyConfig {
             }
         }
 
+        override_from_env(&mut client_cert, "VIBE_CLIENT_CERT");
+        override_from_env(&mut client_key, "VIBE_CLIENT_KEY");
+        override_from_env(&mut client_key_passphrase, "VIBE_CLIENT_KEY_PASSPHRASE");
+        let client_certificate =
+            client_certificate_config(client_cert, client_key, client_key_passphrase);
+
         let oidc_enabled = std::env::var("VIBE_CLI_OIDC_ENABLED")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
@@ -205,15 +248,18 @@ impl ProxyConfig {
             ui_dir,
             pi_models_path: None,
             oidc_enabled,
+            force_oidc: false,
             timeout: Duration::from_secs(DEFAULT_API_TIMEOUT_SECS),
             stream_idle_timeout: Some(Duration::from_secs(DEFAULT_STREAM_IDLE_TIMEOUT_SECS)),
             retry_max_elapsed: Duration::from_secs(DEFAULT_RETRY_MAX_ELAPSED_SECS),
             normalize_tool_call_ids: true,
             min_reasoning_max_tokens: true,
+            enable_builtin_models,
             default_model: None,
             extra_headers,
             user_agent: mistral_vibe_user_agent(),
             enable_system_trust_store,
+            client_certificate,
             allow_origin_rewrite,
             preserve_api_base,
         }
@@ -238,6 +284,50 @@ impl ProxyConfig {
 /// Format Mistral Vibe's native Mistral backend User-Agent (`mistral-client-python/Mistral-Vibe/{version}`).
 pub fn mistral_vibe_user_agent() -> String {
     format!("mistral-client-python/Mistral-Vibe/{VIBE_VERSION}")
+}
+
+fn override_from_env(value: &mut Option<String>, name: &str) {
+    if let Some(env) = std::env::var_os(name) {
+        *value = Some(env.to_string_lossy().into_owned());
+    }
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        return home_dir().unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        if let Some(home) = home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn client_certificate_config(
+    cert: Option<String>,
+    key: Option<String>,
+    passphrase: Option<String>,
+) -> Option<ClientCertificate> {
+    let cert = cert.filter(|v| !v.is_empty());
+    let key = key.filter(|v| !v.is_empty());
+    let passphrase = passphrase.filter(|v| !v.is_empty());
+    let Some(cert) = cert else {
+        if key.is_some() || passphrase.is_some() {
+            tracing::warn!("client_key or client_key_passphrase is set without client_cert, so no client certificate is presented. Set client_cert too.");
+        }
+        return None;
+    };
+    for (name, path) in [("client_cert", Some(cert.as_str())), ("client_key", key.as_deref())] {
+        if path.is_some_and(|path| !expand_home(path).is_absolute()) {
+            tracing::warn!("{name} is a relative path, which resolves against the folder the proxy was started from, not the config file. Use an absolute path.");
+        }
+    }
+    Some(ClientCertificate {
+        cert_file: expand_home(&cert),
+        key_file: key.as_deref().map(expand_home),
+        key_password: passphrase,
+    })
 }
 
 /// Strip a trailing `/vN...` segment from an `api_base` URL, returning the server origin.
@@ -308,6 +398,14 @@ struct VibeConfigToml {
     #[serde(default)]
     enable_system_trust_store: Option<bool>,
     #[serde(default)]
+    enable_builtin_models: Option<bool>,
+    #[serde(default)]
+    client_cert: Option<String>,
+    #[serde(default)]
+    client_key: Option<String>,
+    #[serde(default)]
+    client_key_passphrase: Option<String>,
+    #[serde(default)]
     providers: Vec<VibeProviderToml>,
 }
 
@@ -360,11 +458,25 @@ mod tests {
     }
 
     #[test]
+    fn client_certificate_expands_home_and_redacts_passphrase() {
+        let Some(home) = home_dir() else { return };
+        let cert = client_certificate_config(
+            Some("~/certs/client.pem".to_owned()),
+            Some("~/certs/client.key".to_owned()),
+            Some("secret".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(cert.cert_file, home.join("certs/client.pem"));
+        assert_eq!(cert.key_file, Some(home.join("certs/client.key")));
+        assert!(!format!("{cert:?}").contains("secret"));
+        assert!(client_certificate_config(None, Some("key".to_owned()), None).is_none());
+    }
+
+    #[test]
     fn user_agent_matches_mistral_vibe() {
         assert_eq!(
             mistral_vibe_user_agent(),
-            format!("mistral-client-python/Mistral-Vibe/{VIBE_VERSION}")
+            "mistral-client-python/Mistral-Vibe/3.2.0"
         );
     }
 }
-

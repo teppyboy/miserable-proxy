@@ -16,7 +16,9 @@ use tokio::sync::Mutex;
 use url::{Host, Url};
 
 use crate::auth::browser_sign_in::generate_pkce_pair;
-use crate::auth::{credential_revision, keyring, CredentialKind, CredentialSource, ResolvedCredential};
+use crate::auth::{
+    credential_revision, keyring, CredentialKind, CredentialSource, ResolvedCredential,
+};
 use crate::error::{parse_upstream_error_body, ProxyError};
 
 /// Default OIDC issuer for Mistral Vibe CLI.
@@ -52,7 +54,7 @@ pub const HEADER_EXTERNAL_ORG_ID: &str = "x-external-organization-id";
 /// Tenant header for the Mistral workspace ID.
 pub const HEADER_EXTERNAL_WORKSPACE_ID: &str = "x-external-workspace-id";
 
-/// Built-in OIDC client registration matching Mistral Vibe v3.1.5.
+/// Built-in OIDC client registration matching Mistral Vibe.
 #[derive(Debug, Clone, Copy)]
 struct BuiltinOidcRegistration {
     issuer: &'static str,
@@ -107,8 +109,8 @@ impl OidcConfig {
             opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
         };
 
-        let raw_issuer =
-            non_empty(get_env("VIBE_CLI_OIDC_ISSUER")).unwrap_or_else(|| DEFAULT_OIDC_ISSUER.to_owned());
+        let raw_issuer = non_empty(get_env("VIBE_CLI_OIDC_ISSUER"))
+            .unwrap_or_else(|| DEFAULT_OIDC_ISSUER.to_owned());
         let normalized_issuer = normalize_https_origin_or_url(&raw_issuer, "VIBE_CLI_OIDC_ISSUER")?;
 
         let builtin = lookup_builtin_registration(&normalized_issuer);
@@ -164,7 +166,9 @@ impl OidcConfig {
         let _ = validate_redirect_uri(&self.redirect_uri)?;
 
         if self.client_id.trim().is_empty() {
-            return Err(ProxyError::Config("OIDC client_id cannot be empty".to_owned()));
+            return Err(ProxyError::Config(
+                "OIDC client_id cannot be empty".to_owned(),
+            ));
         }
 
         if !self.scope.split_whitespace().any(|s| s == "openid") {
@@ -291,11 +295,8 @@ impl OidcTokens {
     /// Convert into a `ResolvedCredential` ready for outbound Mistral requests.
     pub fn to_resolved_credential(&self) -> ResolvedCredential {
         let extra_headers = self.tenant_headers();
-        let revision = credential_revision(
-            CredentialKind::OidcIdToken,
-            &self.id_token,
-            &extra_headers,
-        );
+        let revision =
+            credential_revision(CredentialKind::OidcIdToken, &self.id_token, &extra_headers);
         ResolvedCredential {
             kind: CredentialKind::OidcIdToken,
             bearer_token: self.id_token.clone(),
@@ -499,12 +500,14 @@ impl OidcManager {
         let mut guard = self.state.lock().await;
         let mut tokens = match guard.tokens.clone() {
             Some(t) => t,
-            None => load_tokens_from_keyring(&self.config).await?.ok_or_else(|| {
-                ProxyError::AuthRequired(
-                    "No OIDC session found. Run `miserable-proxy login --oidc` to sign in."
-                        .to_owned(),
-                )
-            })?,
+            None => load_tokens_from_keyring(&self.config)
+                .await?
+                .ok_or_else(|| {
+                    ProxyError::AuthRequired(
+                        "No OIDC session found. Run `miserable-proxy login --oidc` to sign in."
+                            .to_owned(),
+                    )
+                })?,
         };
 
         let now = unix_now_secs();
@@ -634,9 +637,8 @@ impl OidcManager {
             )));
         }
 
-        let doc: OidcDiscoveryDocument = serde_json::from_str(&body).map_err(|err| {
-            ProxyError::AuthFailed(format!("Invalid OIDC discovery JSON: {err}"))
-        })?;
+        let doc: OidcDiscoveryDocument = serde_json::from_str(&body)
+            .map_err(|err| ProxyError::AuthFailed(format!("Invalid OIDC discovery JSON: {err}")))?;
 
         validate_discovery_document(&doc, &self.config.issuer)?;
 
@@ -1095,9 +1097,8 @@ fn normalize_https_origin_or_url(raw: &str, field_name: &str) -> Result<String, 
 }
 
 fn validate_redirect_uri(raw: &str) -> Result<Url, ProxyError> {
-    let parsed = Url::parse(raw.trim()).map_err(|err| {
-        ProxyError::Config(format!("Invalid OIDC redirect_uri `{raw}`: {err}"))
-    })?;
+    let parsed = Url::parse(raw.trim())
+        .map_err(|err| ProxyError::Config(format!("Invalid OIDC redirect_uri `{raw}`: {err}")))?;
 
     if !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -1253,7 +1254,9 @@ fn verify_id_token_with_jwk(
     expected_nonce: Option<&str>,
 ) -> Result<(String, u64), ProxyError> {
     let key = DecodingKey::from_jwk(jwk).map_err(|err| {
-        ProxyError::AuthFailed(format!("Failed to construct JWT decoding key from JWK: {err}"))
+        ProxyError::AuthFailed(format!(
+            "Failed to construct JWT decoding key from JWK: {err}"
+        ))
     })?;
 
     let mut validation = Validation::new(alg);
@@ -1322,9 +1325,8 @@ fn unix_now_secs() -> f64 {
 }
 
 async fn save_tokens_to_keyring(tokens: &OidcTokens) -> Result<(), ProxyError> {
-    let json = serde_json::to_string(tokens).map_err(|err| {
-        ProxyError::Internal(format!("Failed to serialize OIDC tokens: {err}"))
-    })?;
+    let json = serde_json::to_string(tokens)
+        .map_err(|err| ProxyError::Internal(format!("Failed to serialize OIDC tokens: {err}")))?;
     keyring::set_oidc_tokens_json(&json).await
 }
 
@@ -1333,7 +1335,9 @@ async fn load_tokens_from_keyring(config: &OidcConfig) -> Result<Option<OidcToke
         return Ok(None);
     };
     let tokens: OidcTokens = serde_json::from_str(&raw).map_err(|err| {
-        ProxyError::AuthFailed(format!("Stored OIDC tokens in keyring are corrupted: {err}"))
+        ProxyError::AuthFailed(format!(
+            "Stored OIDC tokens in keyring are corrupted: {err}"
+        ))
     })?;
 
     if tokens.version != 1 {
@@ -1376,9 +1380,8 @@ fn parse_workspaces_page(raw_body: &str) -> Result<Vec<WorkspaceRecord>, ProxyEr
         ));
     };
 
-    serde_json::from_value(list_val).map_err(|err| {
-        ProxyError::AuthFailed(format!("Failed to parse workspace entries: {err}"))
-    })
+    serde_json::from_value(list_val)
+        .map_err(|err| ProxyError::AuthFailed(format!("Failed to parse workspace entries: {err}")))
 }
 
 fn select_tenant(
@@ -1675,8 +1678,10 @@ mod tests {
         let bad_issuer = HashMap::from([("VIBE_CLI_OIDC_ISSUER", "http://auth.mistral.ai")]);
         assert!(OidcConfig::from_lookup(|k| bad_issuer.get(k).map(|v| (*v).to_owned())).is_err());
 
-        let bad_redirect_host =
-            HashMap::from([("VIBE_CLI_OIDC_REDIRECT_URI", "http://localhost:8766/callback")]);
+        let bad_redirect_host = HashMap::from([(
+            "VIBE_CLI_OIDC_REDIRECT_URI",
+            "http://localhost:8766/callback",
+        )]);
         assert!(
             OidcConfig::from_lookup(|k| bad_redirect_host.get(k).map(|v| (*v).to_owned())).is_err()
         );
@@ -1690,9 +1695,7 @@ mod tests {
 
         let ipv6_loopback =
             HashMap::from([("VIBE_CLI_OIDC_REDIRECT_URI", "http://[::1]:8766/callback")]);
-        assert!(
-            OidcConfig::from_lookup(|k| ipv6_loopback.get(k).map(|v| (*v).to_owned())).is_ok()
-        );
+        assert!(OidcConfig::from_lookup(|k| ipv6_loopback.get(k).map(|v| (*v).to_owned())).is_ok());
 
         let bad_scope = HashMap::from([("VIBE_CLI_OIDC_SCOPE", "email profile")]);
         assert!(OidcConfig::from_lookup(|k| bad_scope.get(k).map(|v| (*v).to_owned())).is_err());

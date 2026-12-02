@@ -209,6 +209,21 @@ impl StreamTranslator {
             ProxyError::IncompleteStream(format!("invalid Mistral SSE JSON chunk: {err}"))
         })?;
 
+        if let Some(error) = val.get("error").filter(|v| !v.is_null()) {
+            let (message, error_type, code) = parse_upstream_error_body(raw_json);
+            let status = error
+                .get("raw_status_code")
+                .and_then(Value::as_u64)
+                .filter(|code| (400..=599).contains(code))
+                .unwrap_or(502) as u16;
+            return Err(ProxyError::UpstreamHttp {
+                status,
+                message: error.as_str().unwrap_or(&message).to_owned(),
+                error_type,
+                code,
+                correlation_id: None,
+            });
+        }
         if is_inline_error(&val) {
             let (message, _, _) = parse_upstream_error_body(raw_json);
             return Err(ProxyError::IncompleteStream(message));
@@ -425,17 +440,14 @@ impl StreamTranslator {
             };
 
             let function = tc.function.and_then(|f| {
-                let name = f
-                    .name
-                    .filter(|s| !s.is_empty())
-                    .and_then(|n| {
-                        if state.last_name.as_deref() == Some(n.as_str()) {
-                            None
-                        } else {
-                            state.last_name = Some(n.clone());
-                            Some(n)
-                        }
-                    });
+                let name = f.name.filter(|s| !s.is_empty()).and_then(|n| {
+                    if state.last_name.as_deref() == Some(n.as_str()) {
+                        None
+                    } else {
+                        state.last_name = Some(n.clone());
+                        Some(n)
+                    }
+                });
                 let arguments = stringify_streaming_arguments(f.arguments.as_ref());
                 if name.is_none() && arguments.is_none() {
                     None
@@ -739,19 +751,41 @@ mod tests {
         let tc2 = &c2[0].choices[0].delta.tool_calls.as_ref().expect("tcs")[0];
         assert!(tc2.id.is_none());
         assert!(tc2.call_type.is_none());
-        assert!(tc2.function.as_ref().and_then(|f| f.name.as_deref()).is_none());
+        assert!(tc2
+            .function
+            .as_ref()
+            .and_then(|f| f.name.as_deref())
+            .is_none());
         assert_eq!(
             tc2.function.as_ref().and_then(|f| f.arguments.as_deref()),
             Some("\"a.rs\"}")
         );
         // finish_reason aligned from "stop" -> "tool_calls"
-        assert_eq!(c2[0].choices[0].finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            c2[0].choices[0].finish_reason.as_deref(),
+            Some("tool_calls")
+        );
         assert_eq!(c2[0].usage.as_ref().map(|u| u.total_tokens), Some(30));
     }
 
     #[test]
+    fn mistral_stream_error_uses_raw_status_or_bad_gateway() {
+        let mut translator =
+            StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
+        for (raw, status) in [(json!(429), 429), (Value::Null, 502), (json!(200), 502)] {
+            let event =
+                json!({"error": {"message": "temporarily unavailable", "raw_status_code": raw}});
+            let err = translator.translate_chunk(&event.to_string()).unwrap_err();
+            let (http, body, _) = err.to_http_parts();
+            assert_eq!(http.as_u16(), status);
+            assert_eq!(body.error.message, "temporarily unavailable");
+        }
+    }
+
+    #[test]
     fn errors_on_finish_reason_error_and_inline_error_and_synthesizes_eof_finish() {
-        let mut tr_err = StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
+        let mut tr_err =
+            StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
         let err = tr_err
             .translate_chunk(
                 &json!({
@@ -769,7 +803,8 @@ mod tests {
         assert!(matches!(inline_err, ProxyError::IncompleteStream(_)));
 
         // Premature clean EOF synthesizes finish_reason
-        let mut tr_eof = StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
+        let mut tr_eof =
+            StreamTranslator::new("mistral-large-4-0".into(), ToolCallIdMap::default());
         tr_eof
             .translate_chunk(
                 &json!({
@@ -864,7 +899,10 @@ mod tests {
         let usage = c3[0].usage.as_ref().expect("usage");
         assert_eq!(usage.total_tokens, 75);
         assert_eq!(
-            usage.prompt_tokens_details.as_ref().and_then(|d| d.cached_tokens),
+            usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens),
             Some(40)
         );
         assert_eq!(
@@ -878,7 +916,10 @@ mod tests {
         // Premature EOF after tool calls synthesizes finish_reason = "tool_calls"
         let fin = tr.finalize();
         assert_eq!(fin.len(), 1);
-        assert_eq!(fin[0].choices[0].finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(
+            fin[0].choices[0].finish_reason.as_deref(),
+            Some("tool_calls")
+        );
     }
 
     #[test]

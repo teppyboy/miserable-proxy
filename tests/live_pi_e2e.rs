@@ -64,7 +64,7 @@ async fn spawn_live_proxy(
 
     let http = miserable_proxy::auth::build_http_client(
         Duration::from_secs(15),
-        config.enable_system_trust_store,
+        &config,
         true,
     )
     .expect("http client");

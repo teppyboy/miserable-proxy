@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT,
+};
 use reqwest::StatusCode;
 use tracing::{debug, warn};
 
@@ -770,9 +772,7 @@ impl MistralUpstreamClient {
                 ProxyError::Config(format!("invalid credential header name `{k}`: {err}"))
             })?;
             let value = HeaderValue::from_str(v).map_err(|err| {
-                ProxyError::Config(format!(
-                    "invalid credential header value for `{k}`: {err}"
-                ))
+                ProxyError::Config(format!("invalid credential header value for `{k}`: {err}"))
             })?;
             headers.insert(name, value);
         }
@@ -795,8 +795,12 @@ impl MistralUpstreamClient {
 
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-        let auth_val = HeaderValue::from_str(&format!("Bearer {}", cred.bearer_token))
-            .map_err(|_| ProxyError::AuthFailed("credential token contains invalid header characters".to_owned()))?;
+        let auth_val =
+            HeaderValue::from_str(&format!("Bearer {}", cred.bearer_token)).map_err(|_| {
+                ProxyError::AuthFailed(
+                    "credential token contains invalid header characters".to_owned(),
+                )
+            })?;
         headers.insert(AUTHORIZATION, auth_val);
 
         if let Some(affinity) = affinity_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -814,12 +818,7 @@ fn build_http_client(
     config: &ProxyConfig,
     follow_redirects: bool,
 ) -> Result<reqwest::Client, ProxyError> {
-    build_http_client_with_proxy(
-        config.timeout,
-        config.enable_system_trust_store,
-        follow_redirects,
-        None,
-    )
+    build_http_client_with_proxy(config.timeout, config, follow_redirects, None)
 }
 
 /// Resolve `{api_base}` into the full `/chat/completions` URL.
@@ -905,7 +904,7 @@ fn parse_retry_after_value(raw: &str, now: DateTime<Utc>) -> Option<Duration> {
     None
 }
 
-fn compute_retry_delay(
+pub(crate) fn compute_retry_delay(
     attempt: u32,
     retry_after: Option<Duration>,
     max_elapsed: Duration,
@@ -1140,7 +1139,11 @@ mod tests {
         cfg.extra_headers
             .insert("x-custom-trace".to_owned(), "trace-9".to_owned());
 
-        let creds = Arc::new(MockCredentialProvider::oidc("oidc-secret-jwt", "org-42", "ws-7"));
+        let creds = Arc::new(MockCredentialProvider::oidc(
+            "oidc-secret-jwt",
+            "org-42",
+            "ws-7",
+        ));
         let client = MistralUpstreamClient::new(cfg.clone(), creds).expect("build client");
 
         let res = client
@@ -1388,11 +1391,9 @@ mod tests {
         let mut cfg = test_config(base_url.clone());
         cfg.stream_idle_timeout = Some(Duration::from_millis(60));
 
-        let client = MistralUpstreamClient::new(
-            cfg,
-            Arc::new(MockCredentialProvider::api_key("k1")),
-        )
-        .expect("client");
+        let client =
+            MistralUpstreamClient::new(cfg, Arc::new(MockCredentialProvider::api_key("k1")))
+                .expect("client");
 
         let mut stream = client
             .chat_completions_stream(&serde_json::json!({"stream":true}), None)
@@ -1419,11 +1420,9 @@ mod tests {
         // Also test normal completion when idle timeout is generous.
         let mut cfg_ok = test_config(base_url);
         cfg_ok.stream_idle_timeout = Some(Duration::from_secs(2));
-        let client_ok = MistralUpstreamClient::new(
-            cfg_ok,
-            Arc::new(MockCredentialProvider::api_key("k1")),
-        )
-        .expect("client");
+        let client_ok =
+            MistralUpstreamClient::new(cfg_ok, Arc::new(MockCredentialProvider::api_key("k1")))
+                .expect("client");
         let mut stream_ok = client_ok
             .chat_completions_stream(&serde_json::json!({"stream":true}), None)
             .await
@@ -1466,8 +1465,7 @@ mod tests {
         cfg.extra_headers
             .insert("User-Agent".to_owned(), "Custom-Agent/1.0".to_owned());
 
-        let creds =
-            Arc::new(MockCredentialProvider::api_key("tok-1").with_refresh("tok-2"));
+        let creds = Arc::new(MockCredentialProvider::api_key("tok-1").with_refresh("tok-2"));
         let client = MistralUpstreamClient::new(cfg, creds.clone()).expect("client");
 
         let err = client
