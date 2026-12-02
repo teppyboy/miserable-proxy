@@ -225,7 +225,7 @@ jobs:
 
   publish-container:
     name: Publish container image (ghcr.io)
-    needs: build-web-ui
+    needs: build-release
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -235,11 +235,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download web-dist artifact
+      - name: Download static musl release archives
         uses: actions/download-artifact@v4
         with:
-          name: web-dist
-          path: web-dist
+          pattern: release-*-unknown-linux-musl
+          merge-multiple: true
+          path: dist/release
+
+      - name: Stage prebuilt binaries per Docker architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            archive="$(ls dist/release/*-"${target}".tar.gz)"
+            mkdir -p "dist/docker/${arch}"
+            tar -xzf "$archive" -C "dist/docker/${arch}" --strip-components=1 --wildcards '*/miserable-proxy'
+            test -x "dist/docker/${arch}/miserable-proxy"
+          done
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -268,6 +282,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: BINARY_SOURCE=prebuilt
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
