@@ -217,6 +217,21 @@ pub fn translate_request(
     if let Some(n) = req.n {
         body.insert("n".to_owned(), json!(n));
     }
+    // Mistral bills a Mistral-API key's calls as API usage unless the body carries
+    // `metadata.call_type`; Vibe CLI requests always do, so mirror them to use the
+    // Vibe plan allowance instead.
+    body.insert(
+        "metadata".to_owned(),
+        json!({
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "version": crate::config::VIBE_VERSION,
+            "call_type": "main_call",
+            "entrypoint": "cli",
+            "client_name": "vibe",
+            "client_version": crate::config::VIBE_VERSION,
+        }),
+    );
 
     let affinity_id = derive_affinity_id(req, client_affinity);
 
@@ -630,6 +645,9 @@ mod tests {
         assert_eq!(obj.get("random_seed"), Some(&json!(42)));
         assert_eq!(obj.get("reasoning_effort"), Some(&json!("high")));
         assert_eq!(obj.get("parallel_tool_calls"), Some(&json!(true)));
+        // Vibe request metadata switches Mistral billing to the Vibe plan allowance.
+        assert_eq!(obj["metadata"]["call_type"], json!("main_call"));
+        assert_eq!(obj["metadata"]["client_name"], json!("vibe"));
 
         // developer -> system, user text array flattened with \n\n
         let msgs = obj["messages"].as_array().expect("messages");

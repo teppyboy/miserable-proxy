@@ -33,6 +33,8 @@ Mistral counts reasoning tokens against `max_tokens`, so a small client budget c
 
 Streaming responses translate mixed `thinking` and `text` chunks, tool call deltas, usage statistics, `"model_length"` finish reasons (mapped to `"length"`), and `[DONE]` into OpenAI SSE frames. Transient upstream SSE errors can be retried in the first five seconds after upstream headers arrive, before any completion data is sent. After output starts, errors are forwarded instead of replaying the request. Upstream requests send Mistral Vibe's `User-Agent` (`mistral-client-python/Mistral-Vibe/3.2.0`) and deterministic `x-affinity` headers, forward `mistral-correlation-id` and `x-miserable-account-id`, and enforce stream idle timeouts.
 
+Mistral decides whether a call is billed as Vibe Code usage or as pay-as-you-go API usage from the request body, not from the credential or User-Agent. A request carrying `metadata.call_type` charges the account's Vibe plan allowance; the same request without it charges API usage, even on a Vibe key. The proxy always sends Vibe's request metadata (`call_type: "main_call"`, `entrypoint: "cli"`, `client_name: "vibe"`, version, OS, and architecture), so proxied calls show up as Vibe Code usage in `/v1/billing/budget` (`vibe_budget`) instead of API usage (`api_budget`).
+
 ### Multi-account pool and per-account proxies
 
 Accounts are stored in `$MISERABLE_PROXY_HOME/accounts.json` (or `$VIBE_HOME/miserable-proxy/accounts.json`), written atomically with `0600` permissions on Unix. Each account can define its own `http://`, `https://`, `socks5://`, or `socks5h://` proxy URL and optional tenant `api_base`. API keys and proxy passwords are masked or redacted in logs, CLI tables, and Admin API responses.
