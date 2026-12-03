@@ -70,6 +70,40 @@ pub struct AccountsListResponse {
     pub accounts: Vec<AccountSummary>,
 }
 
+/// One billing allowance (`vibe_budget` or `api_budget`) from `/api/admin/usage`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageBudget {
+    pub usage_percentage: f64,
+    pub initial_budget: f64,
+    pub currency: Option<String>,
+    pub reset_at: Option<String>,
+    pub payg_enabled: Option<bool>,
+}
+
+impl UsageBudget {
+    /// Allowance already spent, in `currency` units.
+    pub fn used(&self) -> f64 {
+        self.initial_budget * self.usage_percentage / 100.0
+    }
+}
+
+/// Plan and monthly allowances read from Mistral billing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageResponse {
+    pub available: bool,
+    pub error: Option<String>,
+    pub account_label: Option<String>,
+    pub plan: Option<String>,
+    pub plan_name: Option<String>,
+    pub payg_enabled: Option<bool>,
+    pub vibe_payg_enabled: Option<bool>,
+    pub vibe_budget: Option<UsageBudget>,
+    pub api_budget: Option<UsageBudget>,
+    pub fetched_at_unix: u64,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct CreateAccountRequest {
     pub label: String,
@@ -419,7 +453,10 @@ fn extract_error_message(status: u16, raw_body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_body)
         && let Some(msg) = val
             .get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(|m| m.as_str())))
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(|m| m.as_str()))
+            })
             .or_else(|| val.get("message").and_then(|m| m.as_str()))
     {
         return format!("HTTP {status}: {msg}");
@@ -570,7 +607,9 @@ async fn execute_wasm<T: DeserializeOwned>(
         .map_err(|_| "Unexpected fetch response object".to_owned())?;
 
     let status = resp.status();
-    let text_promise = resp.text().map_err(|e| format!("Read body failed: {e:?}"))?;
+    let text_promise = resp
+        .text()
+        .map_err(|e| format!("Read body failed: {e:?}"))?;
     let text = JsFuture::from(text_promise)
         .await
         .map_err(|e| format!("Body await failed: {e:?}"))?

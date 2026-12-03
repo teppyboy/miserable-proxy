@@ -25,7 +25,7 @@ use crate::error::ProxyError;
 use crate::protocol::{
     openai::{model_info_to_openai, OpenAiChatRequest, OpenAiModelList},
     translate_req::translate_request,
-    translate_resp::{translate_non_streaming_response, StreamTranslator},
+    translate_resp::{aggregate_chunks, StreamTranslator},
 };
 use crate::server::admin::BrowserLoginSession;
 use crate::upstream::{compute_retry_delay, is_retryable_status, MistralUpstreamClient};
@@ -50,6 +50,8 @@ pub struct AppState {
     pub started_at: Instant,
     pub listen_url: String,
     pub browser_logins: Arc<tokio::sync::RwLock<HashMap<String, BrowserLoginSession>>>,
+    /// Last billing read, shared by `/api/admin/usage` and `/v1/usage`.
+    pub usage_cache: Arc<std::sync::Mutex<Option<(Instant, crate::auth::billing::UsageResponse)>>>,
 }
 
 impl AppState {
@@ -76,6 +78,7 @@ impl AppState {
             started_at: Instant::now(),
             listen_url: listen_url.into().trim_end_matches('/').to_owned(),
             browser_logins: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            usage_cache: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -347,30 +350,45 @@ async fn handle_non_streaming(
     translated: crate::protocol::translate_req::TranslatedRequest,
     requested_account: Option<&str>,
 ) -> Result<Response, ProxyError> {
-    let upstream_resp = state
+    // The upstream body always streams (as Vibe does); fold the translated chunks back
+    // into one message for the OpenAI client that asked for JSON.
+    let mut upstream_stream = state
         .upstream
-        .chat_completions_json_for_account(
+        .chat_completions_stream_for_account(
             &translated.payload,
             translated.affinity_id.as_deref(),
             requested_account,
         )
         .await?;
+    let correlation_id = upstream_stream.correlation_id.clone();
+    let account_id = upstream_stream.account_id.clone();
 
-    let openai_resp = translate_non_streaming_response(
-        upstream_resp.body,
-        &translated.requested_model,
-        &translated.tool_id_map,
-    )?;
+    let mut translator = StreamTranslator::new(
+        translated.requested_model.clone(),
+        translated.tool_id_map.clone(),
+    );
+    let mut chunks = Vec::new();
+    while let Some(frame) = upstream_stream.frames.next().await {
+        let raw = frame.map_err(|mut err| {
+            if let ProxyError::UpstreamHttp { correlation_id, .. } = &mut err {
+                *correlation_id = upstream_stream.correlation_id.clone();
+            }
+            err
+        })?;
+        chunks.extend(translator.translate_chunk(&raw)?);
+    }
+    chunks.extend(translator.finalize());
 
-    if let (Some(acc_id), Some(usage)) = (&upstream_resp.account_id, &openai_resp.usage) {
+    let openai_resp = aggregate_chunks(chunks, translated.requested_model.clone());
+    if let (Some(acc_id), Some(usage)) = (&account_id, &openai_resp.usage) {
         state
             .accounts
             .record_tokens(acc_id, usage.prompt_tokens, usage.completion_tokens);
     }
 
     let mut resp = (StatusCode::OK, Json(openai_resp)).into_response();
-    attach_correlation_header(&mut resp, upstream_resp.correlation_id.as_deref());
-    attach_account_header(&mut resp, upstream_resp.account_id.as_deref());
+    attach_correlation_header(&mut resp, correlation_id.as_deref());
+    attach_account_header(&mut resp, account_id.as_deref());
     Ok(resp)
 }
 

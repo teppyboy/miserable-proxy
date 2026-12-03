@@ -33,7 +33,9 @@ Mistral counts reasoning tokens against `max_tokens`, so a small client budget c
 
 Streaming responses translate mixed `thinking` and `text` chunks, tool call deltas, usage statistics, `"model_length"` finish reasons (mapped to `"length"`), and `[DONE]` into OpenAI SSE frames. Transient upstream SSE errors can be retried in the first five seconds after upstream headers arrive, before any completion data is sent. After output starts, errors are forwarded instead of replaying the request. Upstream requests send Mistral Vibe's `User-Agent` (`mistral-client-python/Mistral-Vibe/3.2.0`) and deterministic `x-affinity` headers, forward `mistral-correlation-id` and `x-miserable-account-id`, and enforce stream idle timeouts.
 
-Mistral decides whether a call is billed as Vibe Code usage or as pay-as-you-go API usage from the request body, not from the credential or User-Agent. A request carrying `metadata.call_type` charges the account's Vibe plan allowance; the same request without it charges API usage, even on a Vibe key. The proxy always sends Vibe's request metadata (`call_type: "main_call"`, `entrypoint: "cli"`, `client_name: "vibe"`, version, OS, and architecture), so proxied calls show up as Vibe Code usage in `/v1/billing/budget` (`vibe_budget`) instead of API usage (`api_budget`).
+Mistral decides whether a call is billed as Vibe Code usage or as pay-as-you-go API usage from the request body, not from the credential or User-Agent. A request carrying `metadata.call_type` charges the account's Vibe plan allowance; the same request without it charges API usage, even on a Vibe key. The proxy always sends Vibe's request metadata (`call_type: "main_call"`, `entrypoint: "cli"`, `client_name`/`client_version`, version, OS, OS version, architecture, and a `session_id` derived from the affinity key), so proxied calls show up as Vibe Code usage in `/v1/billing/budget` (`vibe_budget`) instead of API usage (`api_budget`).
+
+Upstream requests always ask for `stream: true`, exactly like Vibe: Mistral only emits its native thinking, tool-call, and usage deltas on the streaming path. A client that sent `stream: false` still receives one complete JSON completion, which the proxy assembles from the translated stream. Client fields Vibe itself does not send (`stop`, `response_format`, `tool_choice`, `seed`, ...) are preserved rather than dropped.
 
 ### Multi-account pool and per-account proxies
 
@@ -43,9 +45,28 @@ Traffic can be routed with `round_robin`, `priority_failover`, or `least_used`, 
 
 A `401` whose body says the key was rotated, expired, or revoked marks the account as permanently failed instead of cooling it down: selection skips it, the reason appears in `accounts list`, the Admin API, and the UI, and the account returns only after an admin updates the key or re-enables it.
 
+### Plan usage and quota
+
+`GET /v1/usage` (also `/usage`, bearer-protected when `--proxy-api-key` is set) and `GET /api/admin/usage` read Mistral billing for one account and return both a human-readable summary and CLIProxyAPI's normalized quota shape. Billing is organization-wide, so the first enabled account is used unless `?account=<id>` names another one; results are cached for 60 seconds and `?refresh=true` forces a re-read.
+
+The response carries `plan`, `plan_name`, `payg_enabled`, `vibe_budget`, `api_budget` (each with `usage_percentage`, `initial_budget`, `currency`, `reset_at`, `payg_enabled`), a `subscription` object with `plan`, plus the normalized `groups`/`summary` arrays (`displayName`, `buckets` with `remainingFraction`/`resetTime`/`description`, and `summary` metrics). `available: false` with an `error` means the deployment, plan, or credential does not expose billing. The Rune UI shows the same data in its plan usage panel on the Accounts page.
+
+Because the response already matches CLIProxyAPI's `QuotaFetchResponse`, a declarative quota probe needs no field mapping. Add it to the credential metadata of the `openai-compatibility` entry that points at this proxy:
+
+```yaml
+metadata:
+  quota_probe:
+    method: GET
+    url: http://127.0.0.1:8787/v1/usage
+    header:
+      Authorization: "Bearer $TOKEN$"
+```
+
+CLIProxyAPI then reports the plan and both allowance buckets through `/v0/management/quota/*` without a native plugin.
+
 ### Management UI
 
-The `crates/miserable-ui` crate builds with Rune into both a native GPU desktop binary (`miserable-ui`) and a WebAssembly app bundled into `miserable-proxy`. Release binaries serve gzip-compressed WASM, JS, and Inter font assets at `/ui/` with `ETag` caching and need no external `web-dist/` directory. You can override the embedded bundle at runtime with `--ui-dir`. The UI covers account and proxy management, browser PKCE sign-in, live `/whoami` checks, routing strategy changes, model catalog refreshes, and Pi `models.json` generation.
+The `crates/miserable-ui` crate builds with Rune into both a native GPU desktop binary (`miserable-ui`) and a WebAssembly app bundled into `miserable-proxy`. Release binaries serve gzip-compressed WASM, JS, and Inter font assets at `/ui/` with `ETag` caching and need no external `web-dist/` directory. You can override the embedded bundle at runtime with `--ui-dir`. The UI covers account and proxy management, browser PKCE sign-in, live `/whoami` checks, the plan usage panel (Vibe allowance and API usage with reset dates), routing strategy changes, model catalog refreshes, and Pi `models.json` generation.
 
 ## Installation
 
@@ -222,6 +243,7 @@ To pin a single chat completion request to a specific account, send its ID in th
 | `GET /v1/models` | OpenAI model list with context, vision, and reasoning metadata |
 | `GET /v1/models/{id}` | Single model metadata lookup |
 | `POST /v1/chat/completions` | Streaming and non-streaming OpenAI Chat Completions proxy |
+| `GET /v1/usage` | Plan and allowance read from Mistral billing, in CLIProxyAPI's normalized quota shape |
 | `GET/POST/PATCH/DELETE /api/admin/*` | Admin REST API used by the Rune UI |
 | `GET /ui/` | Embedded Rune WebAssembly management UI (`/ui` redirects to `/ui/`) |
 

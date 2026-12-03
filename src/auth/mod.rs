@@ -1,6 +1,7 @@
 //! Mistral Vibe authentication & credential resolution (API key, `.env`, OS keyring,
 //! PKCE browser sign-in, CLI OIDC, and `/api/vibe/whoami`).
 
+pub mod billing;
 pub mod browser_sign_in;
 pub mod dotenv;
 pub mod keyring;

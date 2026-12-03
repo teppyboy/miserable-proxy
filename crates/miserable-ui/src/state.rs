@@ -9,8 +9,11 @@ use crate::api::{
     BrowserLoginStartResponse, BrowserLoginStatusResponse, ClientConfig, CreateAccountRequest,
     DeleteAccountResponse, HttpMethod, ModelEntry, ModelsListResponse, ModelsRefreshResponse,
     PiConfigResponse, TestAccountResponse, UpdateAccountRequest, UpdateSettingsRequest,
-    WritePiConfigRequest, WritePiConfigResponse,
+    UsageBudget, UsageResponse, WritePiConfigRequest, WritePiConfigResponse,
 };
+
+/// How often the background tick re-reads the plan allowance.
+const USAGE_POLL_SECS: f64 = 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavSection {
@@ -251,6 +254,10 @@ pub struct AppState {
     pub banner: Option<Banner>,
     pub request_seq: u64,
     pub poll_clock_secs: f64,
+    pub usage: Option<UsageResponse>,
+    pub usage_loading: bool,
+    pub usage_error: Option<String>,
+    pub usage_due_secs: f64,
 }
 
 impl Default for AppState {
@@ -299,6 +306,10 @@ impl Default for AppState {
             banner: None,
             request_seq: 0,
             poll_clock_secs: 0.0,
+            usage: None,
+            usage_loading: false,
+            usage_error: None,
+            usage_due_secs: 0.0,
         };
         state.rebuild_local_pi_preview();
         state
@@ -566,6 +577,36 @@ impl AppState {
         );
 
         self.fetch_pi_config();
+        self.load_usage();
+    }
+
+    /// Refresh the plan/allowance panel; billing reads are org-wide, so no account is passed.
+    pub fn load_usage(&mut self) {
+        self.usage_due_secs = self.poll_clock_secs + USAGE_POLL_SECS;
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.usage_loading = true;
+        let cfg = self.client_config();
+        api::dispatch_json::<AppState, UsageResponse>(
+            handle,
+            cfg,
+            HttpMethod::Get,
+            "/api/admin/usage".into(),
+            None,
+            |s, tx, res| {
+                s.usage_loading = false;
+                match res {
+                    Ok(usage) => {
+                        s.usage = Some(usage);
+                        s.usage_error = None;
+                    }
+                    Err(err) => s.usage_error = Some(err),
+                }
+                tx.instant();
+                true
+            },
+        );
     }
 
     pub fn refresh_models(&mut self) {
@@ -1296,6 +1337,9 @@ impl AppState {
 
     pub fn poll_tick(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
         self.poll_clock_secs = now_secs;
+        if now_secs >= self.usage_due_secs && !self.usage_loading {
+            self.load_usage();
+        }
         let session_to_poll = match &mut self.browser_login {
             BrowserLoginState::Waiting {
                 session_id,
@@ -1437,6 +1481,30 @@ impl AppState {
             total_completion_tokens: 912_350,
         };
         self.default_model_input = TextEdit::new("mistral-large-4-0");
+        self.usage = Some(UsageResponse {
+            available: true,
+            account_label: Some("Campus EDU Primary".into()),
+            plan: Some("Student".into()),
+            plan_name: Some("EDU".into()),
+            payg_enabled: Some(false),
+            vibe_payg_enabled: Some(false),
+            vibe_budget: Some(UsageBudget {
+                usage_percentage: 4.2,
+                initial_budget: 150.0,
+                currency: Some("USD".into()),
+                reset_at: Some("2027-01-01T00:00:00Z".into()),
+                payg_enabled: Some(false),
+            }),
+            api_budget: Some(UsageBudget {
+                usage_percentage: 54.7,
+                initial_budget: 15.0,
+                currency: Some("USD".into()),
+                reset_at: Some("2027-01-01T00:00:00Z".into()),
+                payg_enabled: Some(false),
+            }),
+            fetched_at_unix: 1_796_000_000,
+            ..UsageResponse::default()
+        });
         self.accounts = vec![
             AccountSummary {
                 id: "acc-edu-01".into(),

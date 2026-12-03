@@ -1316,3 +1316,59 @@ mod tests {
         assert!(sessions.contains_key("fresh"));
     }
 }
+
+/// Cache TTL for billing reads; Vibe re-reads its allowance after a turn at most once a minute.
+const USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Query for `GET /api/admin/usage` and `GET /v1/usage`.
+#[derive(Debug, Deserialize)]
+pub struct UsageQuery {
+    /// Bypass the one-minute cache.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Read a specific account's billing instead of the first enabled account.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// `GET /api/admin/usage` and `GET /v1/usage`
+///
+/// `POST`-free read of the Vibe plan and both monthly budgets, plus the normalized
+/// quota shape CLIProxyAPI's declarative `quota_probe` consumes.
+pub async fn get_usage(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<UsageQuery>,
+) -> Json<crate::auth::billing::UsageResponse> {
+    Json(usage_snapshot(&state, query.refresh, query.account.as_deref()).await)
+}
+
+async fn usage_snapshot(
+    state: &AppState,
+    force: bool,
+    account: Option<&str>,
+) -> crate::auth::billing::UsageResponse {
+    if !force && account.is_none() {
+        let cache = state.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, cached)) = cache.as_ref() {
+            if at.elapsed() < USAGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let usage = match state.accounts.fetch_billing(account).await {
+        Ok((summary, read)) => crate::auth::billing::UsageResponse::from_read(
+            &summary.id,
+            &summary.label,
+            summary.plan,
+            read,
+        ),
+        Err(err) => crate::auth::billing::UsageResponse::unavailable(err.to_string()),
+    };
+
+    if account.is_none() {
+        *state.usage_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), usage.clone()));
+    }
+    usage
+}

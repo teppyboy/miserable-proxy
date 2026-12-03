@@ -17,8 +17,7 @@ pub const MAX_REQUEST_IMAGES: usize = 8;
 
 const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-const IMAGE_REMOVED_PLACEHOLDER: &str =
-    "[Image removed: only the 8 most recent images are sent]";
+const IMAGE_REMOVED_PLACEHOLDER: &str = "[Image removed: only the 8 most recent images are sent]";
 
 /// Bidirectional map between client `tool_call_id`s and Mistral's strict 9-char alphanumeric IDs.
 #[derive(Debug, Clone, Default)]
@@ -129,8 +128,7 @@ pub fn translate_request(
     };
 
     let stream = req.stream.unwrap_or(false);
-    let sent_effort =
-        resolve_mistral_reasoning_effort(model_info, req.reasoning_effort.as_deref());
+    let sent_effort = resolve_mistral_reasoning_effort(model_info, req.reasoning_effort.as_deref());
     let replay_reasoning = takes_reasoning_input(model_info, sent_effort.as_deref());
 
     let mut tool_id_map = ToolCallIdMap::default();
@@ -148,11 +146,14 @@ pub fn translate_request(
     }
 
     enforce_image_cap(&mut translated_messages, MAX_REQUEST_IMAGES);
+    let affinity_id = derive_affinity_id(req, client_affinity);
 
     let mut body = Map::new();
     body.insert("model".to_owned(), Value::String(canonical_model.clone()));
     body.insert("messages".to_owned(), Value::Array(translated_messages));
-    body.insert("stream".to_owned(), Value::Bool(stream));
+    // Vibe CLI always streams from Mistral (even for compaction), and the non-streaming
+    // handler assembles a response from that stream for OpenAI clients that asked for JSON.
+    body.insert("stream".to_owned(), Value::Bool(true));
 
     if let Some(temp) = req.temperature {
         body.insert("temperature".to_owned(), json!(temp));
@@ -219,21 +220,30 @@ pub fn translate_request(
     }
     // Mistral bills a Mistral-API key's calls as API usage unless the body carries
     // `metadata.call_type`; Vibe CLI requests always do, so mirror them to use the
-    // Vibe plan allowance instead.
-    body.insert(
-        "metadata".to_owned(),
-        json!({
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "version": crate::config::VIBE_VERSION,
-            "call_type": "main_call",
-            "entrypoint": "cli",
-            "client_name": "vibe",
-            "client_version": crate::config::VIBE_VERSION,
-        }),
+    // Vibe plan allowance instead. The rest of the object mirrors
+    // `build_request_metadata` in `vibe/core/telemetry/build_metadata.py`.
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("os".to_owned(), json!(std::env::consts::OS));
+    metadata.insert("arch".to_owned(), json!(std::env::consts::ARCH));
+    if let Some(os_version) = os_version() {
+        metadata.insert("os_version".to_owned(), json!(os_version));
+    }
+    metadata.insert("version".to_owned(), json!(crate::config::VIBE_VERSION));
+    // Vibe's session id is stable for a conversation; the affinity key is the same idea.
+    metadata.insert(
+        "session_id".to_owned(),
+        json!(affinity_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())),
     );
-
-    let affinity_id = derive_affinity_id(req, client_affinity);
+    metadata.insert("call_type".to_owned(), json!("main_call"));
+    metadata.insert("entrypoint".to_owned(), json!("cli"));
+    metadata.insert("client_name".to_owned(), json!("vibe"));
+    metadata.insert(
+        "client_version".to_owned(),
+        json!(crate::config::VIBE_VERSION),
+    );
+    body.insert("metadata".to_owned(), Value::Object(metadata));
 
     Ok(TranslatedRequest {
         payload: Value::Object(body),
@@ -311,7 +321,8 @@ fn translate_assistant_message(
     tool_id_map: &mut ToolCallIdMap,
     tool_names_by_id: &mut HashMap<String, String>,
 ) -> Value {
-    let (content_text, content_thinking) = extract_assistant_text_and_thinking(msg.content.as_ref());
+    let (content_text, content_thinking) =
+        extract_assistant_text_and_thinking(msg.content.as_ref());
 
     let explicit_reasoning = msg
         .reasoning_content
@@ -373,10 +384,7 @@ fn translate_assistant_message(
     out.insert("role".to_owned(), Value::String("assistant".to_owned()));
     out.insert("content".to_owned(), content);
     if has_tool_calls {
-        out.insert(
-            "tool_calls".to_owned(),
-            Value::Array(translated_tool_calls),
-        );
+        out.insert("tool_calls".to_owned(), Value::Array(translated_tool_calls));
     }
     Value::Object(out)
 }
@@ -436,10 +444,7 @@ fn flatten_text_content(content: Option<&Value>) -> String {
 }
 
 fn flatten_text_parts(parts: &[Value]) -> String {
-    let texts: Vec<&str> = parts
-        .iter()
-        .filter_map(extract_text_part)
-        .collect();
+    let texts: Vec<&str> = parts.iter().filter_map(extract_text_part).collect();
     if texts.len() <= 1 {
         texts.first().copied().unwrap_or("").to_owned()
     } else {
@@ -510,10 +515,7 @@ fn enforce_image_cap(messages: &mut [Value], max_images: usize) {
 
 fn translate_tool(tool: &OpenAiTool) -> Value {
     let mut func = Map::new();
-    func.insert(
-        "name".to_owned(),
-        Value::String(tool.function.name.clone()),
-    );
+    func.insert("name".to_owned(), Value::String(tool.function.name.clone()));
     if let Some(desc) = &tool.function.description {
         func.insert("description".to_owned(), Value::String(desc.clone()));
     }
@@ -648,6 +650,12 @@ mod tests {
         // Vibe request metadata switches Mistral billing to the Vibe plan allowance.
         assert_eq!(obj["metadata"]["call_type"], json!("main_call"));
         assert_eq!(obj["metadata"]["client_name"], json!("vibe"));
+        assert_eq!(obj["metadata"]["entrypoint"], json!("cli"));
+        assert_eq!(obj["metadata"]["os"], json!(std::env::consts::OS));
+        // Vibe is session-scoped; the affinity key doubles as its session id.
+        assert_eq!(obj["metadata"]["session_id"], json!("cache-key-1"));
+        // Vibe always streams upstream, so the payload does too even for stream=false clients.
+        assert_eq!(obj["stream"], json!(true));
 
         // developer -> system, user text array flattened with \n\n
         let msgs = obj["messages"].as_array().expect("messages");
@@ -1064,4 +1072,44 @@ mod tests {
         let payload = translate_budget("deepseek-v4-1-flash-1017", Some("high"), None, true);
         assert!(payload.get("max_tokens").is_none());
     }
+}
+
+/// OS version string for Vibe request metadata (`get_platform_version`).
+fn os_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let value = VERSION.get_or_init(detect_os_version);
+    (!value.is_empty()).then_some(value.as_str())
+}
+
+fn detect_os_version() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        return raw.trim().to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(out) = std::process::Command::new("cmd")
+        .args(["/C", "ver"])
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(inner) = raw
+                .split("[Version ")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+            {
+                return inner.trim().to_owned();
+            }
+        }
+    }
+    String::new()
 }

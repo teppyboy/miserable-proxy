@@ -143,7 +143,131 @@ pub fn build_view(state: &AppState, t: &ConsoleTheme) -> El {
         .w_full()
         .gap(18.0)
         .child(control_bar)
+        .child(build_usage_panel(state, t))
         .child(list_panel)
+}
+
+/// Plan label and monthly allowances from Mistral billing (`/api/admin/usage`).
+fn build_usage_panel(state: &AppState, t: &ConsoleTheme) -> El {
+    let header = row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(text("PLAN USAGE").font(t.micro).color(t.ink_faint))
+        .child(spacer())
+        .child(
+            Button::new("Refresh")
+                .icon(&icons::REFRESH)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.load_usage())
+                .build(&t.kit)
+                .key("usage-refresh"),
+        );
+
+    let mut body = col().key("usage-body").w_full().gap(8.0);
+
+    let notice = match (&state.usage, &state.usage_error) {
+        (_, Some(err)) => Some((err.clone(), t.err, t.err_bg)),
+        (Some(usage), None) if !usage.available => Some((
+            usage
+                .error
+                .clone()
+                .unwrap_or_else(|| "Billing is not exposed for this account.".into()),
+            t.ink_muted,
+            t.recessed,
+        )),
+        _ => None,
+    };
+
+    if let Some((message, fg, bg)) = notice {
+        body = body.child(pill(t, &message, bg, fg, None));
+    } else if let Some(usage) = &state.usage {
+        if let Some(plan) = usage.plan.as_deref().or(usage.plan_name.as_deref()) {
+            let mut plan_row = row()
+                .center_y()
+                .gap(10.0)
+                .child(budget_label("Plan", t))
+                .child(pill(t, plan, t.accent_soft, t.accent_ink, Some(t.accent_border)));
+            if usage.payg_enabled == Some(true) || usage.vibe_payg_enabled == Some(true) {
+                plan_row = plan_row.child(pill(
+                    t,
+                    "Pay-as-you-go",
+                    t.warn_bg,
+                    t.warn,
+                    Some(t.warn),
+                ));
+            }
+            body = body.child(plan_row);
+        }
+        for (label, budget) in [
+            ("Vibe allowance", usage.vibe_budget.as_ref()),
+            ("API usage", usage.api_budget.as_ref()),
+        ] {
+            let Some(budget) = budget else { continue };
+            let (fill, fg) = if budget.usage_percentage >= 90.0 {
+                (t.err_bg, t.err)
+            } else if budget.usage_percentage >= 70.0 {
+                (t.warn_bg, t.warn)
+            } else {
+                (t.ok_bg, t.ok)
+            };
+            let currency = budget.currency.as_deref().unwrap_or("USD");
+            let reset = budget
+                .reset_at
+                .as_deref()
+                .and_then(|raw| raw.split('T').next())
+                .map_or_else(String::new, |date| format!(" · resets {date}"));
+            body = body.child(
+                row()
+                    .center_y()
+                    .gap(10.0)
+                    .child(budget_label(label, t))
+                    .child(pill(
+                        t,
+                        &format!("{:.1}% used", budget.usage_percentage),
+                        fill,
+                        fg,
+                        None,
+                    ))
+                    .child(
+                        text(format!(
+                            "{:.2} of {:.2} {currency}{reset}",
+                            budget.used(),
+                            budget.initial_budget
+                        ))
+                        .font(t.body)
+                        .color(t.ink_muted),
+                    ),
+            );
+        }
+    } else {
+        body = body.child(
+            text(if state.usage_loading {
+                "Reading plan usage…"
+            } else {
+                "Plan usage has not been read yet."
+            })
+            .font(t.body)
+            .color(t.ink_muted),
+        );
+    }
+
+    col()
+        .key("usage-panel")
+        .w_full()
+        .gap(12.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(10.0)
+        .fill(t.panel)
+        .border(1.0, t.border)
+        .child(header)
+        .child(body)
+}
+
+fn budget_label(label: &str, t: &ConsoleTheme) -> El {
+    text(label).font(t.body).color(t.ink_muted).w(150.0)
 }
 
 fn build_empty_state(t: &ConsoleTheme) -> El {

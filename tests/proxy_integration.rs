@@ -697,10 +697,10 @@ async fn streaming_tool_calls_and_multiturn_replay_work() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(body2["choices"][0]["message"]["content"], "Done.");
+    assert_eq!(body2["choices"][0]["message"]["content"], "Answer: 42");
     assert_eq!(
         body2["choices"][0]["message"]["reasoning_content"],
-        "Checking carefully."
+        "Thinking step done."
     );
 
     // Verify Turn 2 replayed thinking block, normalized tool_call_id to 9 chars, backfilled tool.name, and fitted xhigh -> high!

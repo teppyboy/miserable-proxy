@@ -34,6 +34,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let openai_protected = Router::new()
         .route("/v1/models", get(routes::list_models))
         .route("/models", get(routes::list_models))
+        .route("/v1/usage", get(admin::get_usage))
+        .route("/usage", get(admin::get_usage))
         .route("/v1/models/{*id}", get(routes::get_model))
         .route("/models/{*id}", get(routes::get_model))
         .route("/v1/chat/completions", post(routes::chat_completions))
@@ -53,6 +55,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     let admin_protected = Router::new()
         .route("/api/admin/overview", get(admin::get_overview))
+        .route("/api/admin/usage", get(admin::get_usage))
         .route(
             "/api/admin/accounts",
             get(admin::list_accounts).post(admin::create_account),

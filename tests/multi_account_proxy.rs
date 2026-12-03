@@ -552,7 +552,7 @@ async fn automatic_failover_on_429_and_401_and_routing_strategies() {
             .unwrap();
     assert_eq!(
         body["choices"][0]["message"]["content"],
-        "served-by:sk-account-b-222222"
+        "streamed ok"
     );
 
     let sum_a = pool.get_summary(&acc_a.id).unwrap();
@@ -561,8 +561,8 @@ async fn automatic_failover_on_429_and_401_and_routing_strategies() {
     let sum_b = pool.get_summary(&acc_b.id).unwrap();
     assert_eq!(sum_b.health, "healthy");
     assert_eq!(sum_b.requests_ok, 1);
-    assert_eq!(sum_b.prompt_tokens, 12);
-    assert_eq!(sum_b.completion_tokens, 8);
+    assert_eq!(sum_b.prompt_tokens, 11);
+    assert_eq!(sum_b.completion_tokens, 7);
 
     // 2. Clear cooldown, make Account A return 401 -> must fail over to Account B and mark A auth_error!
     pool.clear_cooldown(&acc_a.id).unwrap();

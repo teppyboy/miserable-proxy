@@ -493,6 +493,109 @@ impl StreamTranslator {
     }
 }
 
+
+/// Merge translated stream chunks into one non-streaming OpenAI response.
+///
+/// Vibe only streams from Mistral, so the proxy forwards `stream: true` upstream even for a
+/// client that asked for JSON and folds the translated chunks back into one message.
+pub fn aggregate_chunks(chunks: Vec<OpenAiChatChunk>, fallback_model: String) -> OpenAiChatResponse {
+    let mut id = String::new();
+    let mut created = 0;
+    let mut model = fallback_model;
+    let mut usage = None;
+    let mut role = "assistant".to_owned();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason = None;
+    // (index, id, name, arguments) per tool call, in upstream order.
+    let mut calls: Vec<(u32, String, String, String)> = Vec::new();
+
+    for chunk in chunks {
+        if !chunk.id.is_empty() {
+            id = chunk.id;
+        }
+        if chunk.created != 0 {
+            created = chunk.created;
+        }
+        if !chunk.model.is_empty() {
+            model = chunk.model;
+        }
+        if chunk.usage.is_some() {
+            usage = chunk.usage;
+        }
+        for choice in chunk.choices {
+            if let Some(value) = choice.delta.role {
+                role = value;
+            }
+            if let Some(text) = choice.delta.content {
+                content.push_str(&text);
+            }
+            if let Some(text) = choice.delta.reasoning_content {
+                reasoning.push_str(&text);
+            }
+            for call in choice.delta.tool_calls.unwrap_or_default() {
+                let pos = match calls.iter().position(|(index, ..)| *index == call.index) {
+                    Some(pos) => pos,
+                    None => {
+                        calls.push((call.index, String::new(), String::new(), String::new()));
+                        calls.len() - 1
+                    }
+                };
+                let slot = &mut calls[pos];
+                if let Some(value) = call.id {
+                    slot.1 = value;
+                }
+                if let Some(function) = call.function {
+                    if let Some(name) = function.name {
+                        slot.2 = name;
+                    }
+                    if let Some(arguments) = function.arguments {
+                        slot.3.push_str(&arguments);
+                    }
+                }
+            }
+            if choice.finish_reason.is_some() {
+                finish_reason = choice.finish_reason;
+            }
+        }
+    }
+
+    let has_calls = !calls.is_empty();
+    let tool_calls: Vec<OpenAiResponseToolCall> = calls
+        .into_iter()
+        .map(|(_, id, name, arguments)| OpenAiResponseToolCall {
+            id,
+            call_type: "function".to_owned(),
+            function: OpenAiResponseToolFunction { name, arguments },
+        })
+        .collect();
+
+    OpenAiChatResponse {
+        id: if id.is_empty() {
+            format!("chatcmpl-{}", uuid::Uuid::new_v4())
+        } else {
+            id
+        },
+        object: "chat.completion".to_owned(),
+        created: if created == 0 {
+            current_unix_timestamp()
+        } else {
+            created
+        },
+        model,
+        choices: vec![OpenAiChoice {
+            index: 0,
+            message: OpenAiResponseMessage {
+                role,
+                content: (!content.is_empty()).then_some(content),
+                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                tool_calls: has_calls.then_some(tool_calls),
+            },
+            finish_reason,
+        }],
+        usage,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1001,5 +1104,30 @@ mod tests {
                 .as_deref(),
             Some("call_10")
         );
+    }
+
+    #[test]
+    fn aggregate_chunks_folds_stream_into_one_message() {
+        let chunks: Vec<OpenAiChatChunk> = serde_json::from_value(serde_json::json!([
+            {"id":"c1","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"think "},"finish_reason":null}]},
+            {"id":"c1","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"content":"hi","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"pa"}}]},"finish_reason":null}]},
+            {"id":"c1","object":"chat.completion.chunk","created":7,"model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+        ]))
+        .expect("chunks");
+
+        let resp = aggregate_chunks(chunks, "fallback".to_owned());
+
+        assert_eq!(resp.id, "c1");
+        assert_eq!(resp.object, "chat.completion");
+        assert_eq!(resp.model, "m");
+        let choice = &resp.choices[0];
+        assert_eq!(choice.message.content.as_deref(), Some("hi"));
+        assert_eq!(choice.message.reasoning_content.as_deref(), Some("think "));
+        assert_eq!(choice.finish_reason.as_deref(), Some("tool_calls"));
+        let call = &choice.message.tool_calls.as_ref().expect("tool calls")[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.function.name, "read");
+        assert_eq!(call.function.arguments, "{\"path\":\"a\"}");
+        assert_eq!(resp.usage.as_ref().map(|u| u.total_tokens), Some(5));
     }
 }

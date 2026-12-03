@@ -16,6 +16,7 @@ use crate::accounts::store::{
     ACCOUNT_STORE_VERSION,
 };
 use crate::auth::{
+    billing::{self, BillingRead},
     build_http_client_with_proxy, make_api_key_credential, whoami, AuthManager, CredentialKind,
     CredentialSource, ResolvedCredential,
 };
@@ -855,6 +856,42 @@ impl AccountPool {
             "All enabled Mistral accounts have authentication errors. Update account API keys or clear cooldowns."
                 .to_owned(),
         ))
+    }
+
+    /// Read the plan and budgets from `/v1/billing/*` for `account_id` (default: first enabled
+    /// account). Billing is organization-wide, so one account represents the pool.
+    pub async fn fetch_billing(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<(AccountSummary, BillingRead), ProxyError> {
+        let selected = {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            let entry = match account_id {
+                Some(id) => guard.entries.iter().find(|e| e.record.id == id),
+                None => guard.entries.iter().find(|e| e.record.enabled),
+            }
+            .ok_or_else(|| ProxyError::NotFound("No enabled Mistral account".to_owned()))?;
+            entry_to_selected(entry)
+        };
+
+        let api_base = selected
+            .api_base
+            .clone()
+            .unwrap_or_else(|| self.config.api_base.clone());
+        let cred = self
+            .resolve_account_credential(&selected, &api_base)
+            .await?;
+        let client = self.http_client_for(selected.proxy_url.as_deref(), cred.follow_redirects)?;
+        let read = tokio::time::timeout(
+            Duration::from_secs(10),
+            billing::fetch_billing(&client, &api_base, &cred, &self.config.user_agent),
+        )
+        .await
+        .map_err(|_| ProxyError::UpstreamTransport("billing read timed out".to_owned()))??;
+        let summary = self
+            .get_summary(&selected.id)
+            .ok_or_else(|| ProxyError::NotFound(format!("Account `{}` not found", selected.id)))?;
+        Ok((summary, read))
     }
 
     /// Resolve a `ResolvedCredential` for a selected account.
