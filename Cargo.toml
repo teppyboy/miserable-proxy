@@ -27,7 +27,7 @@ clap = { version = "4", features = ["derive", "env"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 getrandom = "0.3"
-jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+jsonwebtoken = { version = "10", default-features = false, features = ["use_pem"] }
 open = "5"
 percent-encoding = "2"
 pkcs8 = { version = "0.10.2", features = ["encryption", "pem", "std"] }
