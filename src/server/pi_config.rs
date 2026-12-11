@@ -75,7 +75,10 @@ pub fn build_pi_models_file_json(opts: &PiProviderOptions, models: &[ModelInfo])
         opts.provider_name.clone(),
         build_pi_provider_json(opts, models),
     );
-    Value::Object(Map::from_iter([("providers".to_owned(), Value::Object(providers))]))
+    Value::Object(Map::from_iter([(
+        "providers".to_owned(),
+        Value::Object(providers),
+    )]))
 }
 
 /// Read an existing Pi `models.json` (if present, tolerating `//` and `/* */` comments),
@@ -129,9 +132,8 @@ pub fn merge_into_pi_models_file(
         build_pi_provider_json(opts, models),
     );
 
-    let mut rendered = serde_json::to_string_pretty(&Value::Object(root_obj)).map_err(|err| {
-        ProxyError::Config(format!("failed to serialize Pi models JSON: {err}"))
-    })?;
+    let mut rendered = serde_json::to_string_pretty(&Value::Object(root_obj))
+        .map_err(|err| ProxyError::Config(format!("failed to serialize Pi models JSON: {err}")))?;
     rendered.push('\n');
 
     write_file_atomically(path, rendered.as_bytes())
@@ -376,6 +378,7 @@ mod tests {
             output_price: 6.0,
             cached_input_price: Some(0.5),
             created: 1_700_000_000,
+            output_modalities: None,
         }
     }
 

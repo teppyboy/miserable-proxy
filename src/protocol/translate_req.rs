@@ -158,10 +158,13 @@ pub fn translate_request(
     if let Some(temp) = req.temperature {
         body.insert("temperature".to_owned(), json!(temp));
     }
-    if let Some(top_p) = req.top_p {
-        if req.temperature != Some(0.0) {
-            body.insert("top_p".to_owned(), json!(top_p));
-        }
+    // Some Mistral models default below 1, which is invalid with greedy sampling.
+    if let Some(top_p) = if req.temperature == Some(0.0) {
+        Some(1.0)
+    } else {
+        req.top_p
+    } {
+        body.insert("top_p".to_owned(), json!(top_p));
     }
     let mut max_tokens = req.max_tokens.or(req.max_completion_tokens);
     if min_reasoning_max_tokens
@@ -582,6 +585,46 @@ fn derive_affinity_id(req: &OpenAiChatRequest, client_affinity: Option<&str>) ->
     Some(hex)
 }
 
+/// OS version string for Vibe request metadata (`get_platform_version`).
+fn os_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let value = VERSION.get_or_init(detect_os_version);
+    (!value.is_empty()).then_some(value.as_str())
+}
+
+fn detect_os_version() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        return raw.trim().to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(out) = std::process::Command::new("cmd")
+        .args(["/C", "ver"])
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(inner) = raw
+                .split("[Version ")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+            {
+                return inner.trim().to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,8 +683,7 @@ mod tests {
         assert!(!obj.contains_key("service_tier"));
         assert!(!obj.contains_key("user"));
         assert!(!obj.contains_key("seed"));
-        // top_p omitted when temperature == 0.0
-        assert!(!obj.contains_key("top_p"));
+        assert_eq!(obj.get("top_p"), Some(&json!(1.0)));
         // Mapped keys present
         assert_eq!(obj.get("max_tokens"), Some(&json!(1024)));
         assert_eq!(obj.get("random_seed"), Some(&json!(42)));
@@ -671,6 +713,19 @@ mod tests {
 
         // affinity derived from prompt_cache_key
         assert_eq!(translated.affinity_id.as_deref(), Some("cache-key-1"));
+    }
+
+    #[test]
+    fn greedy_sampling_sets_top_p_when_the_client_omits_it() {
+        let req = serde_json::from_value(json!({
+            "model": "mistral-large-4-0",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "temperature": 0.0
+        }))
+        .unwrap();
+        let translated =
+            translate_request(&req, None, "mistral-large-4-0".into(), None, true, false).unwrap();
+        assert_eq!(translated.payload["top_p"], json!(1.0));
     }
 
     #[test]
@@ -1072,44 +1127,4 @@ mod tests {
         let payload = translate_budget("deepseek-v4-1-flash-1017", Some("high"), None, true);
         assert!(payload.get("max_tokens").is_none());
     }
-}
-
-/// OS version string for Vibe request metadata (`get_platform_version`).
-fn os_version() -> Option<&'static str> {
-    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let value = VERSION.get_or_init(detect_os_version);
-    (!value.is_empty()).then_some(value.as_str())
-}
-
-fn detect_os_version() -> String {
-    #[cfg(target_os = "linux")]
-    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
-        return raw.trim().to_owned();
-    }
-    #[cfg(target_os = "macos")]
-    if let Ok(out) = std::process::Command::new("sw_vers")
-        .arg("-productVersion")
-        .output()
-    {
-        if out.status.success() {
-            return String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        }
-    }
-    #[cfg(windows)]
-    if let Ok(out) = std::process::Command::new("cmd")
-        .args(["/C", "ver"])
-        .output()
-    {
-        if out.status.success() {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            if let Some(inner) = raw
-                .split("[Version ")
-                .nth(1)
-                .and_then(|rest| rest.split(']').next())
-            {
-                return inner.trim().to_owned();
-            }
-        }
-    }
-    String::new()
 }

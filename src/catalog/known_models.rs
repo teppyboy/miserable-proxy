@@ -22,6 +22,13 @@ fn no_reasoning() -> Option<ReasoningSupport> {
 
 /// Built-in default & known Mistral Vibe models matching Mistral Vibe's schema and live catalog.
 pub fn builtin_default_models() -> Vec<ModelInfo> {
+    let mut models = known_model_profiles();
+    // Older plans may still expose Medium live; do not advertise it without discovery.
+    models.retain(|model| model.id != "mistral-medium-latest");
+    models
+}
+
+fn known_model_profiles() -> Vec<ModelInfo> {
     vec![
         ModelInfo {
             id: s("mistral-large-4-0"),
@@ -48,6 +55,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 2.1,
             cached_input_price: Some(0.07),
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("mistral-medium-latest"),
@@ -78,6 +86,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 7.5,
             cached_input_price: Some(0.15),
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("zai-glm-5-3"),
@@ -100,6 +109,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("zai-glm-5-3-flash"),
@@ -122,6 +132,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("deepseek-v4-1-flash-1017"),
@@ -144,6 +155,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("mistral-large-2512"),
@@ -163,6 +175,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("mistral-vibe-cli-fast"),
@@ -182,6 +195,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
         ModelInfo {
             id: s("codestral-latest"),
@@ -201,6 +215,7 @@ pub fn builtin_default_models() -> Vec<ModelInfo> {
             output_price: 0.0,
             cached_input_price: None,
             created: DEFAULT_MODEL_CREATED,
+            output_modalities: Some(sv(&["text"])),
         },
     ]
 }
@@ -221,16 +236,34 @@ pub fn find_known_model(model_id: &str) -> Option<ModelInfo> {
         .map(str::trim)
         .filter(|seg| !seg.is_empty() && *seg != trimmed);
 
-    let models = builtin_default_models();
+    let models = known_model_profiles();
+    let deployment = stripped.unwrap_or(trimmed).to_ascii_lowercase();
 
-    // The EU deployment shares model capabilities, not an upstream model ID.
-    if stripped
-        .unwrap_or(trimmed)
-        .eq_ignore_ascii_case("zai-glm-5-3-flash-eu")
-    {
-        let mut profile = models.into_iter().find(|m| m.id == "zai-glm-5-3-flash")?;
-        profile.id = s("zai-glm-5-3-flash-eu");
-        return Some(profile);
+    // Reuse capability profiles without sending requests to a different deployment.
+    let profile = match deployment.as_str() {
+        "zai-glm-5-4" | "glm-5-4" | "zai-glm-5-4-eu" => Some("zai-glm-5-3"),
+        "zai-glm-5-3-flash-eu" | "zai-glm-5-3-flash-vibe-free" => Some("zai-glm-5-3-flash"),
+        _ => None,
+    };
+    if let Some(base) = profile {
+        let mut model = models.into_iter().find(|m| m.id == base)?;
+        model.id = if deployment == "glm-5-4" {
+            s("zai-glm-5-4")
+        } else {
+            deployment
+        };
+        model.aliases.clear();
+        if model.id == "zai-glm-5-4" {
+            model.aliases.push(s("glm-5-4"));
+        }
+        if model.id.starts_with("zai-glm-5-4") {
+            model.display_name = s("GLM 5.4 (Mistral Hosted)");
+            model.description = Some(s("Z.ai GLM 5.4 hosted on Mistral"));
+        }
+        if model.id == "zai-glm-5-3-flash-vibe-free" {
+            model.context_window = 262_144;
+        }
+        return Some(model);
     }
 
     // Canonical ID matches take precedence over alias matches.
@@ -252,6 +285,34 @@ pub fn find_known_model(model_id: &str) -> Option<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enriches_new_glm_deployments_without_collapsing_their_ids() {
+        for (requested, id, window, vision) in [
+            ("glm-5-4", "zai-glm-5-4", 1_048_576, false),
+            ("zai-glm-5-4-eu", "zai-glm-5-4-eu", 1_048_576, false),
+            (
+                "zai-glm-5-3-flash-vibe-free",
+                "zai-glm-5-3-flash-vibe-free",
+                262_144,
+                true,
+            ),
+        ] {
+            let model = find_known_model(requested).unwrap();
+            assert_eq!(model.id, id);
+            assert_eq!(model.context_window, window);
+            assert_eq!(model.supports_vision, vision);
+            assert_eq!(model.reasoning.unwrap().levels, ["low", "high", "max"]);
+        }
+    }
+
+    #[test]
+    fn medium_is_known_but_not_advertised_offline() {
+        assert!(find_known_model("mistral-medium-latest").is_some());
+        assert!(!builtin_default_models()
+            .iter()
+            .any(|m| m.id == "mistral-medium-latest"));
+    }
 
     #[test]
     fn finds_by_id_alias_case_and_provider_prefix() {

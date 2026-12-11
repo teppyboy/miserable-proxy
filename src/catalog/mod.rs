@@ -65,6 +65,8 @@ pub struct ModelInfo {
     pub cached_input_price: Option<f64>,
     /// Unix timestamp for OpenAI `created` field.
     pub created: i64,
+    /// Output modalities only when confirmed (upstream field or known profile); `None` = unknown.
+    pub output_modalities: Option<Vec<String>>,
 }
 
 impl ModelInfo {
@@ -291,6 +293,8 @@ fn parse_catalog_entry(entry: &Value) -> Option<ModelInfo> {
         output_price,
         cached_input_price,
         created,
+        output_modalities: parse_output_modalities(obj.get("output_modalities"))
+            .or_else(|| known.as_ref().and_then(|k| k.output_modalities.clone())),
     })
 }
 
@@ -411,7 +415,20 @@ fn parse_v1_model_entry(entry: &Value) -> Option<ModelInfo> {
         output_price: known.as_ref().map_or(0.0, |k| k.output_price),
         cached_input_price: known.as_ref().and_then(|k| k.cached_input_price),
         created,
+        output_modalities: parse_output_modalities(obj.get("output_modalities"))
+            .or_else(|| known.as_ref().and_then(|k| k.output_modalities.clone())),
     })
+}
+
+fn parse_output_modalities(val: Option<&Value>) -> Option<Vec<String>> {
+    let out: Vec<String> = val?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    (!out.is_empty()).then_some(out)
 }
 
 fn parse_reasoning_support(val: Option<&Value>) -> Option<ReasoningSupport> {
@@ -620,7 +637,12 @@ impl ModelCatalog {
         if let Ok(ua) = HeaderValue::from_str(user_agent) {
             header_map.insert(USER_AGENT, ua);
         }
-        for (name, value) in headers {
+        for (name, value) in self
+            .config
+            .extra_headers
+            .iter()
+            .chain(headers.iter().map(|(name, value)| (name, value)))
+        {
             if let (Ok(hn), Ok(hv)) = (
                 HeaderName::from_bytes(name.as_bytes()),
                 HeaderValue::from_str(value),
@@ -1026,7 +1048,9 @@ mod tests {
         let app = Router::new()
             .route(
                 "/v1/model-catalog",
-                get(|| async {
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers["x-project"], "configured-project");
+                    assert_eq!(headers["authorization"], "Bearer test-key");
                     Json(json!({
                         "models": [
                             {
@@ -1077,8 +1101,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let catalog = ModelCatalog::new(ProxyConfig::load_default(), reqwest::Client::new())
-            .expect("catalog");
+        let mut config = ProxyConfig::load_default();
+        config.extra_headers = HashMap::from([
+            ("x-project".to_owned(), "configured-project".to_owned()),
+            ("Authorization".to_owned(), "Bearer ignored".to_owned()),
+        ]);
+        let catalog = ModelCatalog::new(config, reqwest::Client::new()).expect("catalog");
         let api_base = format!("http://{addr}/v1");
         let count = catalog
             .refresh_with_headers(

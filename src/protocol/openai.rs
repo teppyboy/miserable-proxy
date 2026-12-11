@@ -280,6 +280,8 @@ pub struct OpenAiModelObject {
     pub context_length: u32,
     pub max_output_tokens: u32,
     pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_modalities: Option<Vec<String>>,
     pub supported_reasoning_levels: Vec<String>,
     pub capabilities: OpenAiModelCapabilities,
     pub cost: OpenAiModelCost,
@@ -305,6 +307,7 @@ pub fn model_info_to_openai(info: &ModelInfo) -> OpenAiModelObject {
         context_length: info.context_window,
         max_output_tokens: info.max_output_tokens,
         input_modalities,
+        output_modalities: info.output_modalities.clone(),
         supported_reasoning_levels: info.supported_reasoning_wire_values(),
         capabilities: OpenAiModelCapabilities {
             reasoning: info.supports_reasoning(),
@@ -370,5 +373,20 @@ mod tests {
         assert!(codestral.supported_reasoning_levels.is_empty());
         assert!(!codestral.capabilities.reasoning);
         assert!(!codestral.capabilities.vision);
+        assert_eq!(large.output_modalities, Some(vec!["text".to_owned()]));
+        assert_eq!(codestral.output_modalities, Some(vec!["text".to_owned()]));
+    }
+
+    #[test]
+    fn output_modalities_omitted_when_unknown() {
+        let mut info = builtin_default_models().remove(0);
+        info.output_modalities = None;
+        let v = serde_json::to_value(model_info_to_openai(&info)).unwrap();
+        assert!(v.get("output_modalities").is_none());
+        assert!(v.get("input_modalities").is_some());
+
+        info.output_modalities = Some(vec!["text".to_owned()]);
+        let v = serde_json::to_value(model_info_to_openai(&info)).unwrap();
+        assert_eq!(v["output_modalities"], serde_json::json!(["text"]));
     }
 }

@@ -17,7 +17,8 @@ use url::{Host, Url};
 
 use crate::auth::browser_sign_in::generate_pkce_pair;
 use crate::auth::{
-    credential_revision, keyring, CredentialKind, CredentialSource, ResolvedCredential,
+    credential_revision, oidc_store::OidcStore, CredentialKind, CredentialSource,
+    ResolvedCredential,
 };
 use crate::error::{parse_upstream_error_body, ProxyError};
 
@@ -61,6 +62,7 @@ struct BuiltinOidcRegistration {
     client_id: &'static str,
     audience: &'static str,
     web_origins: &'static [&'static str],
+    regional_api_origins: &'static [&'static str],
 }
 
 const BUILTIN_REGISTRATIONS: &[BuiltinOidcRegistration] = &[
@@ -69,6 +71,7 @@ const BUILTIN_REGISTRATIONS: &[BuiltinOidcRegistration] = &[
         client_id: "829da7e7-628f-4795-829a-8cca609c76d4",
         audience: "https://api.mistral.ai",
         web_origins: &["https://chat.mistral.ai", "https://console.mistral.ai"],
+        regional_api_origins: &["https://api.eu.mistral.ai", "https://api.us.mistral.ai"],
     },
     BuiltinOidcRegistration {
         issuer: "https://auth.globalaegis.net",
@@ -78,6 +81,7 @@ const BUILTIN_REGISTRATIONS: &[BuiltinOidcRegistration] = &[
             "https://chat.globalaegis.net",
             "https://console.globalaegis.net",
         ],
+        regional_api_origins: &["https://api.eu.globalaegis.net"],
     },
 ];
 
@@ -139,6 +143,7 @@ impl OidcConfig {
             .unwrap_or_else(|| DEFAULT_OIDC_SCOPE.to_owned());
 
         let web_origins = builtin
+            .filter(|b| is_primary_audience(&audience, b))
             .map(|b| b.web_origins.iter().map(|s| (*s).to_owned()).collect())
             .unwrap_or_default();
 
@@ -191,8 +196,12 @@ impl OidcConfig {
             return false;
         };
 
+        let regional_api_origins = lookup_builtin_registration(&self.issuer)
+            .filter(|builtin| is_primary_audience(&self.audience, builtin))
+            .map_or(&[][..], |builtin| builtin.regional_api_origins);
         std::iter::once(self.audience.as_str())
             .chain(self.web_origins.iter().map(String::as_str))
+            .chain(regional_api_origins.iter().copied())
             .filter_map(canonical_destination_origin)
             .any(|allowed| allowed == target_origin)
     }
@@ -212,12 +221,10 @@ impl OidcConfig {
 /// Selected Mistral organization/workspace tenant associated with an OIDC session.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OidcTenant {
+    #[serde(default)]
+    pub selection: String,
     pub organization_id: String,
     pub workspace_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization_name: Option<String>,
 }
 
 /// Persisted OIDC token bundle compatible with Mistral Vibe's `ai.mistral.vibe.oidc`
@@ -230,7 +237,7 @@ pub struct OidcTokens {
     pub audience: String,
     pub subject: String,
     pub access_token: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub refresh_token: Option<String>,
     pub id_token: String,
     pub expires_at: f64,
@@ -240,6 +247,8 @@ pub struct OidcTokens {
     pub id_token_expires_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<OidcTenant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl fmt::Debug for OidcTokens {
@@ -317,6 +326,8 @@ pub struct OidcDiscoveryDocument {
     pub jwks_uri: String,
     #[serde(default)]
     pub revocation_endpoint: Option<String>,
+    #[serde(default)]
+    pub device_authorization_endpoint: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -328,6 +339,16 @@ struct TokenEndpointResponse {
     id_token: Option<String>,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct DeviceAuthorization {
+    device_code: String,
+    user_code: String,
+    verification_uri: String,
+    verification_uri_complete: Option<String>,
+    expires_in: u64,
+    interval: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,10 +372,6 @@ struct WorkspaceRecord {
     #[serde(default)]
     organization_id: Option<String>,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    organization_name: Option<String>,
-    #[serde(default)]
     is_default: Option<bool>,
     #[serde(default)]
     organization: Option<OrganizationRef>,
@@ -364,8 +381,6 @@ struct WorkspaceRecord {
 struct OrganizationRef {
     #[serde(default)]
     id: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
 }
 
 struct OidcState {
@@ -381,6 +396,7 @@ pub struct OidcManager {
     http: reqwest::Client,
     user_agent: String,
     state: Mutex<OidcState>,
+    store: OidcStore,
 }
 
 impl OidcManager {
@@ -390,6 +406,7 @@ impl OidcManager {
             config,
             http,
             user_agent: user_agent.into(),
+            store: OidcStore::default(),
             state: Mutex::new(OidcState {
                 tokens: None,
                 discovery: None,
@@ -397,6 +414,32 @@ impl OidcManager {
                 last_unauthorized_refresh: None,
             }),
         }
+    }
+
+    pub(super) fn with_store(
+        mut self,
+        home: &std::path::Path,
+        setting: Option<String>,
+    ) -> Result<Self, ProxyError> {
+        self.store = OidcStore::new(home, setting)?;
+        Ok(self)
+    }
+
+    pub(super) fn uses_memory_store(&self) -> bool {
+        self.store.is_memory()
+    }
+
+    async fn save_tokens(&self, tokens: &OidcTokens) -> Result<String, ProxyError> {
+        let raw = serde_json::to_string(tokens)
+            .map_err(|_| ProxyError::Internal("Failed to serialize OIDC tokens".to_owned()))?;
+        self.store.save(raw).await
+    }
+
+    pub(super) async fn load_tokens(&self) -> Result<Option<OidcTokens>, ProxyError> {
+        let Some(raw) = self.store.read().await? else {
+            return Ok(None);
+        };
+        decode_stored_tokens(&raw, &self.config)
     }
 
     /// Borrow the active OIDC configuration.
@@ -410,6 +453,16 @@ impl OidcManager {
         open_browser: bool,
         on_url: impl FnOnce(&str),
     ) -> Result<OidcTokens, ProxyError> {
+        self.login_browser(open_browser, on_url)
+            .await
+            .map(|(tokens, _)| tokens)
+    }
+
+    pub(super) async fn login_browser(
+        &self,
+        open_browser: bool,
+        on_url: impl FnOnce(&str),
+    ) -> Result<(OidcTokens, String), ProxyError> {
         let (bind_addr, expected_path) = parse_loopback_redirect(&self.config.redirect_uri)?;
         let discovery = self.fetch_discovery().await?;
 
@@ -452,6 +505,160 @@ impl OidcManager {
             .exchange_authorization_code(&discovery.token_endpoint, &code, &code_verifier)
             .await?;
 
+        self.finish_login(&discovery, token_resp, Some(nonce)).await
+    }
+
+    pub(super) async fn login_device(
+        &self,
+        open_browser: bool,
+        on_code: impl FnOnce(&str, &str),
+    ) -> Result<(OidcTokens, String), ProxyError> {
+        let discovery = self.fetch_discovery().await?;
+        let endpoint = discovery
+            .device_authorization_endpoint
+            .as_deref()
+            .ok_or_else(|| {
+                ProxyError::AuthFailed(
+                    "OIDC issuer does not offer device sign-in; use --oidc-flow browser".to_owned(),
+                )
+            })?;
+        normalize_https_origin_or_url(endpoint, "device_authorization_endpoint")?;
+        let resp = self
+            .http
+            .post(endpoint)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            .form(&[
+                ("client_id", self.config.client_id.as_str()),
+                ("scope", self.config.scope.as_str()),
+                ("audience", self.config.audience.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|_| {
+                ProxyError::UpstreamTransport("OIDC device authorization request failed".to_owned())
+            })?;
+        if !resp.status().is_success() {
+            return Err(ProxyError::AuthFailed(format!(
+                "OIDC device authorization returned HTTP {}; try --oidc-flow browser",
+                resp.status().as_u16()
+            )));
+        }
+        let device: DeviceAuthorization = resp.json().await.map_err(|_| {
+            ProxyError::AuthFailed("Invalid OIDC device authorization response".to_owned())
+        })?;
+        let verification = device.verification_url()?;
+        if device.device_code.trim().is_empty() || device.expires_in == 0 {
+            return Err(ProxyError::AuthFailed(
+                "Invalid OIDC device authorization response".to_owned(),
+            ));
+        }
+        on_code(&device.verification_uri, &device.user_code);
+        if open_browser {
+            let _ = open::that_detached(verification.as_str());
+        }
+        let token_resp = self
+            .poll_device_token(&discovery.token_endpoint, &device)
+            .await?;
+        self.finish_login(&discovery, token_resp, None).await
+    }
+
+    async fn poll_device_token(
+        &self,
+        endpoint: &str,
+        device: &DeviceAuthorization,
+    ) -> Result<TokenEndpointResponse, ProxyError> {
+        let mut interval = Duration::from_secs(device.interval.unwrap_or(5).max(1));
+        let expires = Duration::from_secs(device.expires_in.min(1800));
+        let poll = async {
+            let mut wait = interval;
+            let mut consecutive_errors = 0;
+            loop {
+                tokio::time::sleep(wait.min(expires)).await;
+                let response = self
+                    .http
+                    .post(endpoint)
+                    .header(reqwest::header::USER_AGENT, &self.user_agent)
+                    .form(&[
+                        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                        ("client_id", self.config.client_id.as_str()),
+                        ("device_code", device.device_code.as_str()),
+                    ])
+                    .timeout(Duration::from_secs(30))
+                    .send()
+                    .await;
+                let resp = match response {
+                    Ok(resp) if !resp.status().is_server_error() => resp,
+                    Ok(_) | Err(_) => {
+                        consecutive_errors += 1;
+                        if consecutive_errors >= 4 {
+                            return Err(ProxyError::UpstreamTransport("OIDC device sign-in failed after repeated connection or server errors".to_owned()));
+                        }
+                        wait = wait.saturating_mul(2);
+                        continue;
+                    }
+                };
+                consecutive_errors = 0;
+                match resp.status() {
+                    reqwest::StatusCode::OK => {
+                        return resp.json().await.map_err(|_| {
+                            ProxyError::AuthFailed("Invalid OIDC device token response".to_owned())
+                        })
+                    }
+                    reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                        interval = interval.saturating_add(Duration::from_secs(5));
+                        wait = crate::upstream::parse_retry_after(resp.headers())
+                            .map_or(interval, |delay| interval.max(delay));
+                        continue;
+                    }
+                    reqwest::StatusCode::BAD_REQUEST => {
+                        let error = resp.json::<serde_json::Value>().await.ok();
+                        match error
+                            .as_ref()
+                            .and_then(|v| v.get("error"))
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some("authorization_pending") => {}
+                            Some("slow_down") => {
+                                interval = interval.saturating_add(Duration::from_secs(5))
+                            }
+                            Some("access_denied") => {
+                                return Err(ProxyError::AuthFailed(
+                                    "OIDC device sign-in was denied".to_owned(),
+                                ))
+                            }
+                            Some("expired_token") => {
+                                return Err(ProxyError::AuthFailed(
+                                    "OIDC device code expired; retry sign-in".to_owned(),
+                                ))
+                            }
+                            _ => {
+                                return Err(ProxyError::AuthFailed(
+                                    "OIDC device sign-in was rejected".to_owned(),
+                                ))
+                            }
+                        }
+                    }
+                    status => {
+                        return Err(ProxyError::AuthFailed(format!(
+                            "OIDC device token endpoint returned HTTP {}",
+                            status.as_u16()
+                        )))
+                    }
+                }
+                wait = interval;
+            }
+        };
+        tokio::time::timeout(expires, poll).await.map_err(|_| {
+            ProxyError::AuthFailed("OIDC device code expired; retry sign-in".to_owned())
+        })?
+    }
+
+    async fn finish_login(
+        &self,
+        discovery: &OidcDiscoveryDocument,
+        token_resp: TokenEndpointResponse,
+        nonce: Option<String>,
+    ) -> Result<(OidcTokens, String), ProxyError> {
         let id_token = token_resp
             .id_token
             .filter(|t| !t.trim().is_empty())
@@ -460,7 +667,7 @@ impl OidcManager {
             })?;
 
         let (subject, id_token_exp) = self
-            .verify_id_token(&discovery, &id_token, Some(&nonce))
+            .verify_id_token(discovery, &id_token, nonce.as_deref())
             .await?;
 
         let now = unix_now_secs();
@@ -476,20 +683,21 @@ impl OidcManager {
             refresh_token: token_resp.refresh_token,
             id_token,
             expires_at,
-            nonce: Some(nonce),
+            nonce,
             id_token_expires_at: Some(id_token_exp as f64),
             tenant: None,
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
         };
 
         let tenant = self.discover_tenant(&tokens).await?;
         tokens.tenant = Some(tenant);
 
-        save_tokens_to_keyring(&tokens).await?;
+        let storage = self.save_tokens(&tokens).await?;
 
         let mut guard = self.state.lock().await;
         guard.tokens = Some(tokens.clone());
         guard.last_unauthorized_refresh = None;
-        Ok(tokens)
+        Ok((tokens, storage))
     }
 
     /// Resolve a valid OIDC credential for `target_url`, refreshing proactively if expiring
@@ -500,23 +708,21 @@ impl OidcManager {
         let mut guard = self.state.lock().await;
         let mut tokens = match guard.tokens.clone() {
             Some(t) => t,
-            None => load_tokens_from_keyring(&self.config)
-                .await?
-                .ok_or_else(|| {
-                    ProxyError::AuthRequired(
-                        "No OIDC session found. Run `miserable-proxy login --oidc` to sign in."
-                            .to_owned(),
-                    )
-                })?,
+            None => self.load_tokens().await?.ok_or_else(|| {
+                ProxyError::AuthRequired(
+                    "No OIDC session found. Run `miserable-proxy login --oidc` to sign in."
+                        .to_owned(),
+                )
+            })?,
         };
 
         let now = unix_now_secs();
         if tokens.is_expiring_soon(now) {
             tokens = self.refresh_tokens_locked(&mut guard, &tokens).await?;
-        } else if tokens.tenant.is_none() {
+        } else if self.tenant_needs_refresh(&tokens) {
             let tenant = self.discover_tenant(&tokens).await?;
             tokens.tenant = Some(tenant);
-            let _ = save_tokens_to_keyring(&tokens).await;
+            let _ = self.save_tokens(&tokens).await;
         }
 
         guard.tokens = Some(tokens.clone());
@@ -532,7 +738,7 @@ impl OidcManager {
 
         let current = match guard.tokens.clone() {
             Some(t) => t,
-            None => match load_tokens_from_keyring(&self.config).await? {
+            None => match self.load_tokens().await? {
                 Some(t) => t,
                 None => return Ok(false),
             },
@@ -570,7 +776,7 @@ impl OidcManager {
         Ok(true)
     }
 
-    /// Best-effort RFC 7009 token revocation followed by removing stored OIDC tokens from keyring.
+    /// Best-effort RFC 7009 token revocation followed by removing stored OIDC tokens.
     pub async fn logout(&self) -> Result<(), ProxyError> {
         let stored = {
             let mut guard = self.state.lock().await;
@@ -579,30 +785,40 @@ impl OidcManager {
             cached
         };
 
-        let tokens = match stored {
-            Some(t) => Some(t),
-            None => load_tokens_from_keyring(&self.config).await.ok().flatten(),
+        let mut sessions: Vec<_> = stored.into_iter().collect();
+        for raw in self.store.stored_for_logout().await {
+            if let Ok(Some(tokens)) = decode_stored_tokens(&raw, &self.config) {
+                sessions.push(tokens);
+            }
+        }
+        let endpoint = if sessions.is_empty() {
+            None
+        } else {
+            self.fetch_discovery()
+                .await
+                .ok()
+                .and_then(|doc| doc.revocation_endpoint)
         };
-
-        if let Some(tokens) = tokens {
-            if let Ok(discovery) = self.fetch_discovery().await {
-                if let Some(revocation_endpoint) = discovery.revocation_endpoint.as_deref() {
-                    let (token, hint) = match tokens.refresh_token.as_deref() {
-                        Some(rt) if !rt.trim().is_empty() => (rt, "refresh_token"),
-                        _ => (tokens.access_token.as_str(), "access_token"),
-                    };
-                    if let Err(err) = self
-                        .revoke_token(revocation_endpoint, token, hint, &tokens.client_id)
-                        .await
-                    {
-                        tracing::warn!(error = %err, "RFC 7009 OIDC token revocation failed");
-                    }
+        if let Some(endpoint) = endpoint {
+            let mut seen = std::collections::HashSet::new();
+            for tokens in &sessions {
+                let (token, hint) = match tokens.refresh_token.as_deref() {
+                    Some(rt) if !rt.trim().is_empty() => (rt, "refresh_token"),
+                    _ => (tokens.access_token.as_str(), "access_token"),
+                };
+                if !seen.insert(token) {
+                    continue;
+                }
+                if let Err(err) = self
+                    .revoke_token(&endpoint, token, hint, &tokens.client_id)
+                    .await
+                {
+                    tracing::warn!(error = %err, "RFC 7009 OIDC token revocation failed");
                 }
             }
         }
 
-        let _ = keyring::delete_oidc_tokens_json().await?;
-        Ok(())
+        self.store.clear().await
     }
 
     async fn fetch_discovery(&self) -> Result<OidcDiscoveryDocument, ProxyError> {
@@ -844,13 +1060,14 @@ impl OidcManager {
             nonce: current.nonce.clone(),
             id_token_expires_at: Some(id_token_exp as f64),
             tenant: current.tenant.clone(),
+            session_id: current.session_id.clone(),
         };
 
-        if updated.tenant.is_none() {
+        if self.tenant_needs_refresh(&updated) {
             updated.tenant = Some(self.discover_tenant(&updated).await?);
         }
 
-        save_tokens_to_keyring(&updated).await?;
+        self.save_tokens(&updated).await?;
         Ok(updated)
     }
 
@@ -988,6 +1205,17 @@ impl OidcManager {
         Ok(())
     }
 
+    fn tenant_needs_refresh(&self, tokens: &OidcTokens) -> bool {
+        tokens.tenant.as_ref().is_none_or(|tenant| {
+            tenant.selection != self.config.workspace_id.as_deref().unwrap_or_default()
+                || self
+                    .config
+                    .organization_id
+                    .as_ref()
+                    .is_some_and(|id| *id != tenant.organization_id)
+        })
+    }
+
     /// Discover the active organization & workspace via `GET {audience}/v1/users/me/workspaces`.
     async fn discover_tenant(&self, tokens: &OidcTokens) -> Result<OidcTenant, ProxyError> {
         if let (Some(org_id), Some(ws_id)) = (
@@ -995,10 +1223,9 @@ impl OidcManager {
             self.config.workspace_id.as_ref(),
         ) {
             return Ok(OidcTenant {
+                selection: ws_id.clone(),
                 organization_id: org_id.clone(),
                 workspace_id: ws_id.clone(),
-                workspace_name: None,
-                organization_name: None,
             });
         }
 
@@ -1096,6 +1323,44 @@ fn normalize_https_origin_or_url(raw: &str, field_name: &str) -> Result<String, 
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
+impl DeviceAuthorization {
+    fn verification_url(&self) -> Result<Url, ProxyError> {
+        let invalid = || {
+            ProxyError::AuthFailed("Invalid OIDC device verification URL or user code".to_owned())
+        };
+        let parse = |raw: &str| {
+            let url = Url::parse(raw).map_err(|_| invalid())?;
+            if raw.chars().any(|c| c.is_control() || c.is_whitespace())
+                || url.scheme() != "https"
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+            {
+                return Err(invalid());
+            }
+            Ok(url)
+        };
+        if self.user_code.trim().is_empty()
+            || self.user_code.len() > 128
+            || self.user_code.chars().any(char::is_control)
+        {
+            return Err(invalid());
+        }
+        let base = parse(&self.verification_uri)?;
+        match &self.verification_uri_complete {
+            Some(raw) => {
+                let url = parse(raw)?;
+                if url.origin() != base.origin() {
+                    return Err(invalid());
+                }
+                Ok(url)
+            }
+            None => Ok(base),
+        }
+    }
+}
+
 fn validate_redirect_uri(raw: &str) -> Result<Url, ProxyError> {
     let parsed = Url::parse(raw.trim())
         .map_err(|err| ProxyError::Config(format!("Invalid OIDC redirect_uri `{raw}`: {err}")))?;
@@ -1165,6 +1430,14 @@ fn parse_loopback_redirect(redirect_uri: &str) -> Result<(SocketAddr, String), P
     })?;
     let path = parsed.path().to_owned();
     Ok((SocketAddr::new(ip, port), path))
+}
+
+fn is_primary_audience(audience: &str, builtin: &BuiltinOidcRegistration) -> bool {
+    Url::parse(audience).ok().is_some_and(|url| {
+        url.path() == "/"
+            && canonical_destination_origin(audience)
+                == canonical_destination_origin(builtin.audience)
+    })
 }
 
 fn canonical_destination_origin(raw: &str) -> Option<(String, String, u16)> {
@@ -1324,21 +1597,9 @@ fn unix_now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn save_tokens_to_keyring(tokens: &OidcTokens) -> Result<(), ProxyError> {
-    let json = serde_json::to_string(tokens)
-        .map_err(|err| ProxyError::Internal(format!("Failed to serialize OIDC tokens: {err}")))?;
-    keyring::set_oidc_tokens_json(&json).await
-}
-
-async fn load_tokens_from_keyring(config: &OidcConfig) -> Result<Option<OidcTokens>, ProxyError> {
-    let Some(raw) = keyring::get_oidc_tokens_json().await? else {
-        return Ok(None);
-    };
-    let tokens: OidcTokens = serde_json::from_str(&raw).map_err(|err| {
-        ProxyError::AuthFailed(format!(
-            "Stored OIDC tokens in keyring are corrupted: {err}"
-        ))
-    })?;
+fn decode_stored_tokens(raw: &str, config: &OidcConfig) -> Result<Option<OidcTokens>, ProxyError> {
+    let tokens: OidcTokens = serde_json::from_str(raw)
+        .map_err(|_| ProxyError::AuthFailed("Stored OIDC tokens are invalid".to_owned()))?;
 
     if tokens.version != 1 {
         return Err(ProxyError::AuthFailed(format!(
@@ -1399,17 +1660,12 @@ fn select_tenant(
                 .or_else(|| rec.organization.as_ref().and_then(|o| o.id.as_deref()))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())?;
-            let org_name = rec
-                .organization_name
-                .clone()
-                .or_else(|| rec.organization.as_ref().and_then(|o| o.name.clone()));
             Some((
                 rec.is_default.unwrap_or(false),
                 OidcTenant {
+                    selection: preferred_ws.unwrap_or_default().to_owned(),
                     organization_id: org_id.to_owned(),
                     workspace_id: ws_id.to_owned(),
-                    workspace_name: rec.name.clone(),
-                    organization_name: org_name,
                 },
             ))
         })
@@ -1720,6 +1976,31 @@ mod tests {
     }
 
     #[test]
+    fn regional_destinations_require_the_matching_issuer_and_primary_audience() {
+        let cfg = OidcConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(cfg.audience, "https://api.mistral.ai");
+        assert!(cfg.is_destination_allowed("https://api.eu.mistral.ai/v1/models"));
+        assert!(cfg.is_destination_allowed("https://api.us.mistral.ai:443/v1/chat/completions"));
+        assert!(!cfg.is_destination_allowed("https://api.eu.mistral.ai:444/v1/models"));
+        assert!(!cfg.is_destination_allowed("https://api.eu.globalaegis.net/v1/models"));
+
+        let cfg = OidcConfig::from_lookup(|key| {
+            (key == "VIBE_CLI_OIDC_ISSUER").then(|| "https://auth.globalaegis.net".into())
+        })
+        .unwrap();
+        assert!(cfg.is_destination_allowed("https://api.eu.globalaegis.net/v1/models"));
+        assert!(!cfg.is_destination_allowed("https://api.eu.mistral.ai/v1/models"));
+
+        let cfg = OidcConfig::from_lookup(|key| {
+            (key == "VIBE_CLI_OIDC_AUDIENCE").then(|| "https://example.com".into())
+        })
+        .unwrap();
+        assert!(cfg.is_destination_allowed("https://example.com/v1/models"));
+        assert!(!cfg.is_destination_allowed("https://api.eu.mistral.ai/v1/models"));
+        assert!(!cfg.is_destination_allowed("https://console.mistral.ai/api/vibe/account-context"));
+    }
+
+    #[test]
     fn oidc_tokens_debug_redacts_secrets_and_checks_expiry() {
         let tokens = OidcTokens {
             version: 1,
@@ -1734,11 +2015,11 @@ mod tests {
             nonce: Some("super-secret-nonce".to_owned()),
             id_token_expires_at: Some(1950.0),
             tenant: Some(OidcTenant {
+                selection: String::new(),
                 organization_id: "org-1".to_owned(),
                 workspace_id: "ws-1".to_owned(),
-                workspace_name: Some("Default".to_owned()),
-                organization_name: None,
             }),
+            session_id: None,
         };
 
         let dbg = format!("{tokens:?}");
@@ -1760,6 +2041,97 @@ mod tests {
                 (HEADER_EXTERNAL_WORKSPACE_ID.to_owned(), "ws-1".to_owned()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn resolves_vibe_file_store_credentials_without_using_the_keyring() {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = OidcConfig::from_lookup(|_| None).unwrap();
+        let fixture = serde_json::json!({
+            "version": 1, "issuer": cfg.issuer, "client_id": cfg.client_id, "audience": cfg.audience,
+            "subject": "test-user", "access_token": "test-access", "refresh_token": null,
+            "id_token": "test-id", "expires_at": unix_now_secs() + 3600.0, "session_id": "vibe-session",
+            "tenant": { "selection": "", "organization_id": "org", "workspace_id": "ws" }
+        });
+        let path = home.path().join("oidc_tokens.json");
+        crate::auth::dotenv::write_private_file(
+            &path,
+            &serde_json::json!({
+                "version": 1, "entries": { "cli-oidc:v1:tokens": fixture.to_string() }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let manager = OidcManager::new(cfg, reqwest::Client::new(), "test")
+            .with_store(home.path(), Some("file".to_owned()))
+            .unwrap();
+        let resolved = manager
+            .resolve("https://api.eu.mistral.ai/v1/models")
+            .await
+            .unwrap();
+        assert_eq!(resolved.bearer_token, "test-id");
+        assert_eq!(resolved.extra_headers[1].1, "ws");
+        let stored = manager.load_tokens().await.unwrap().unwrap();
+        manager.save_tokens(&stored).await.unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let disk_token: serde_json::Value =
+            serde_json::from_str(disk["entries"]["cli-oidc:v1:tokens"].as_str().unwrap()).unwrap();
+        assert_eq!(disk_token["session_id"], "vibe-session");
+        assert_eq!(disk_token["tenant"], fixture["tenant"]);
+        manager.store.clear_file().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn device_token_poll_retries_pending_and_slows_down() {
+        use axum::{
+            extract::State, http::StatusCode, response::IntoResponse, routing::post, Form, Json,
+            Router,
+        };
+        let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().route("/token", post(
+            |State(calls): State<std::sync::Arc<Mutex<Vec<tokio::time::Instant>>>>, Form(form): Form<HashMap<String, String>>| async move {
+                assert_eq!(form["grant_type"], "urn:ietf:params:oauth:grant-type:device_code");
+                assert_eq!(form["device_code"], "fixture-device-code");
+                let mut calls = calls.lock().await;
+                calls.push(tokio::time::Instant::now());
+                match calls.len() {
+                    1 => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"authorization_pending"}))).into_response(),
+                    2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    3 => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"slow_down"}))).into_response(),
+                    _ => Json(serde_json::json!({"access_token":"fixture-access", "id_token":"fixture-id"})).into_response(),
+                }
+            }
+        )).with_state(calls.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let manager = OidcManager::new(
+            OidcConfig::from_lookup(|_| None).unwrap(),
+            reqwest::Client::new(),
+            "test",
+        );
+        let mut device = DeviceAuthorization {
+            device_code: "fixture-device-code".into(),
+            user_code: "ABCD-EFGH".into(),
+            verification_uri: "https://auth.mistral.ai/device".into(),
+            verification_uri_complete: Some("https://auth.mistral.ai/device?code=ABCD-EFGH".into()),
+            expires_in: 60,
+            interval: Some(1),
+        };
+        assert!(device.verification_url().is_ok());
+        device.verification_uri_complete = Some("https://other.example/device".into());
+        assert!(device.verification_url().is_err());
+        tokio::time::pause();
+        let token = manager.poll_device_token(&endpoint, &device).await.unwrap();
+        assert_eq!(token.id_token.as_deref(), Some("fixture-id"));
+        let calls = calls.lock().await;
+        assert_eq!(calls.len(), 4);
+        assert!(calls[1] - calls[0] >= Duration::from_secs(1));
+        assert!(calls[2] - calls[1] >= Duration::from_secs(2));
+        assert!(calls[3] - calls[2] >= Duration::from_secs(6));
+        server.abort();
     }
 
     #[tokio::test]

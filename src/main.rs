@@ -59,7 +59,7 @@ struct Cli {
     #[arg(long, global = true)]
     console_url: Option<String>,
 
-    /// Force experimental CLI OIDC authentication mode.
+    /// Force CLI OIDC authentication mode.
     #[arg(long, global = true)]
     oidc: bool,
 
@@ -181,13 +181,13 @@ impl stdfmt::Debug for ServeArgs {
 
 #[derive(Args)]
 struct LoginArgs {
-    /// Authenticate via Mistral Vibe browser PKCE sign-in (default if no other mode is passed).
+    /// Force Mistral Vibe's API-key browser sign-in instead of OIDC.
     #[arg(long, conflicts_with_all = ["oidc_login", "set_api_key"])]
     browser: bool,
 
-    /// Authenticate via Mistral Vibe CLI OIDC browser flow (auth.mistral.ai).
-    #[arg(long = "oidc-flow", conflicts_with_all = ["browser", "set_api_key"])]
-    oidc_login: bool,
+    /// Use OIDC sign-in; optionally select browser, device or auto.
+    #[arg(long = "oidc-flow", num_args = 0..=1, default_missing_value = "browser", conflicts_with_all = ["browser", "set_api_key"])]
+    oidc_login: Option<OidcFlow>,
 
     /// Save an API key directly instead of browser sign-in.
     #[arg(long = "set-api-key", value_name = "KEY")]
@@ -200,6 +200,47 @@ struct LoginArgs {
     /// Persist API key to a specific .env file instead of OS keyring.
     #[arg(long)]
     save_env: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum OidcFlow {
+    Auto,
+    Browser,
+    Device,
+}
+
+fn resolve_oidc_flow(
+    requested: Option<OidcFlow>,
+    get_env: impl Fn(&str) -> Option<String>,
+    linux: bool,
+) -> Result<OidcFlow> {
+    let preference = match requested {
+        Some(flow) => flow,
+        None => match get_env("VIBE_CLI_OIDC_FLOW")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "auto" => OidcFlow::Auto,
+            "browser" => OidcFlow::Browser,
+            "device" => OidcFlow::Device,
+            _ => bail!("VIBE_CLI_OIDC_FLOW must be auto, browser, or device"),
+        },
+    };
+    if preference != OidcFlow::Auto {
+        return Ok(preference);
+    }
+    let present = |name| get_env(name).is_some_and(|value| !value.is_empty());
+    let has_display = ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(present);
+    let ssh = ["SSH_CONNECTION", "SSH_TTY", "SSH_CLIENT"]
+        .into_iter()
+        .any(present);
+    Ok(if !has_display && (linux || ssh) {
+        OidcFlow::Device
+    } else {
+        OidcFlow::Browser
+    })
 }
 
 impl stdfmt::Debug for LoginArgs {
@@ -574,11 +615,7 @@ async fn cmd_serve(mut config: ProxyConfig, args: ServeArgs) -> Result<()> {
         );
     }
 
-    let http = miserable_proxy::auth::build_http_client(
-        Duration::from_secs(15),
-        &config,
-        true,
-    )?;
+    let http = miserable_proxy::auth::build_http_client(Duration::from_secs(15), &config, true)?;
     let catalog = Arc::new(ModelCatalog::new(config.clone(), http)?);
     let upstream = Arc::new(MistralUpstreamClient::with_account_pool(
         config.clone(),
@@ -630,11 +667,23 @@ async fn cmd_login(config: ProxyConfig, args: LoginArgs) -> Result<()> {
     let auth = AuthManager::new(config)?;
     let outcome = if let Some(key) = args.set_api_key {
         auth.login_api_key(&key, args.save_env.as_deref()).await?
-    } else if args.oidc_login || (!args.browser && auth.uses_oidc()) {
-        auth.login_oidc(!args.no_browser, |url| {
-            println!("Open this URL in your browser to sign in with Mistral OIDC:\n  {url}");
-        })
-        .await?
+    } else if args.oidc_login.is_some() || (!args.browser && auth.uses_oidc()) {
+        let flow = resolve_oidc_flow(
+            args.oidc_login,
+            |key| std::env::var(key).ok(),
+            cfg!(target_os = "linux"),
+        )?;
+        if flow == OidcFlow::Device {
+            auth.login_oidc_device(!args.no_browser, |url, code| {
+                println!("Open {url} and enter this Mistral sign-in code: {code}");
+            })
+            .await?
+        } else {
+            auth.login_oidc(!args.no_browser, |url| {
+                println!("Open this URL in your browser to sign in with Mistral OIDC:\n  {url}");
+            })
+            .await?
+        }
     } else {
         auth.login_browser(!args.no_browser, |url| {
             println!("Open this URL in your browser to sign in to Mistral Vibe:\n  {url}");
@@ -719,11 +768,7 @@ async fn cmd_status(config: ProxyConfig) -> Result<()> {
 
 async fn cmd_models(config: ProxyConfig, args: ModelsArgs) -> Result<()> {
     let auth = AuthManager::new(config.clone())?;
-    let http = miserable_proxy::auth::build_http_client(
-        Duration::from_secs(15),
-        &config,
-        true,
-    )?;
+    let http = miserable_proxy::auth::build_http_client(Duration::from_secs(15), &config, true)?;
     let catalog = ModelCatalog::new(config.clone(), http)?;
     refresh_catalog_best_effort(&config, &auth, &catalog).await;
 
@@ -769,11 +814,7 @@ async fn cmd_models(config: ProxyConfig, args: ModelsArgs) -> Result<()> {
 
 async fn cmd_pi_config(config: ProxyConfig, args: PiConfigArgs) -> Result<()> {
     let auth = AuthManager::new(config.clone())?;
-    let http = miserable_proxy::auth::build_http_client(
-        Duration::from_secs(15),
-        &config,
-        true,
-    )?;
+    let http = miserable_proxy::auth::build_http_client(Duration::from_secs(15), &config, true)?;
     let catalog = ModelCatalog::new(config.clone(), http)?;
     refresh_catalog_best_effort(&config, &auth, &catalog).await;
     let models = catalog.list_models().await;
@@ -1186,6 +1227,37 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("--proxy-api-key"));
         assert!(msg.contains("--allow-insecure-remote"));
+    }
+
+    #[test]
+    fn oidc_login_accepts_explicit_and_headless_device_flow() {
+        let cli =
+            Cli::try_parse_from(["miserable-proxy", "login", "--oidc-flow", "device"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Login(args) if args.oidc_login == Some(OidcFlow::Device))
+        );
+        let cli = Cli::try_parse_from(["miserable-proxy", "login", "--oidc-flow"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Login(args) if args.oidc_login == Some(OidcFlow::Browser))
+        );
+        assert_eq!(
+            resolve_oidc_flow(None, |_| None, true).unwrap(),
+            OidcFlow::Device
+        );
+        assert_eq!(
+            resolve_oidc_flow(
+                None,
+                |key| (key == "DISPLAY").then(|| ":0".to_owned()),
+                true
+            )
+            .unwrap(),
+            OidcFlow::Browser
+        );
+        assert_eq!(
+            resolve_oidc_flow(Some(OidcFlow::Browser), |_| Some("device".to_owned()), true)
+                .unwrap(),
+            OidcFlow::Browser
+        );
     }
 
     #[test]

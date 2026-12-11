@@ -591,7 +591,7 @@ async fn streaming_mixed_thinking_and_text_and_strict_sanitization_work() {
     let (hdrs, payload) = &captured[0];
     assert_eq!(
         hdrs.get("user-agent").and_then(|v| v.to_str().ok()),
-        Some("mistral-client-python/Mistral-Vibe/3.2.0")
+        Some("mistral-client-python/Mistral-Vibe/3.2.3")
     );
     assert_eq!(
         hdrs.get("x-affinity").and_then(|v| v.to_str().ok()),
@@ -599,6 +599,8 @@ async fn streaming_mixed_thinking_and_text_and_strict_sanitization_work() {
     );
     assert_eq!(payload["model"], "mistral-large-4-0");
     assert_eq!(payload["reasoning_effort"], "low");
+    assert_eq!(payload["metadata"]["version"], "3.2.3");
+    assert_eq!(payload["metadata"]["client_version"], "3.2.3");
     // Reasoning requests raise a small client budget to the model's max output tokens.
     assert_eq!(payload["max_tokens"], 65536);
     assert_eq!(payload["random_seed"], 42);

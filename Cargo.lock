@@ -1443,7 +1443,7 @@ dependencies = [
 
 [[package]]
 name = "miserable-proxy"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -1462,6 +1462,7 @@ dependencies = [
  "percent-encoding",
  "pkcs8",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

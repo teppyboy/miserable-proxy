@@ -1,6 +1,6 @@
 [package]
 name = "miserable-proxy"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "Rust partial reimplementation of Mistral Vibe exposing an OpenAI-compatible proxy for Pi coding agent"
 license = "Apache-2.0"
@@ -51,6 +51,9 @@ keyring = "4.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring-core = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

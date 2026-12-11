@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 /// Mistral Vibe version emulated in `User-Agent` and metadata.
-pub const VIBE_VERSION: &str = "3.2.0";
+pub const VIBE_VERSION: &str = "3.2.3";
 
 /// Default Mistral API base URL (`vibe/core/config/_defaults.py`).
 pub const DEFAULT_MISTRAL_API_BASE: &str = "https://api.mistral.ai/v1";
@@ -53,7 +53,10 @@ impl fmt::Debug for ClientCertificate {
         f.debug_struct("ClientCertificate")
             .field("cert_file", &self.cert_file)
             .field("key_file", &self.key_file)
-            .field("key_password", &self.key_password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "key_password",
+                &self.key_password.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -187,6 +190,7 @@ impl ProxyConfig {
                 .into_iter()
                 .find(|p| p.name == "mistral" || p.backend.as_deref() == Some("mistral"))
             {
+                extra_headers = provider.resolved_headers(|name| std::env::var(name).ok());
                 if let Some(base) = provider.api_base.filter(|s| !s.trim().is_empty()) {
                     api_base = base;
                 }
@@ -202,7 +206,6 @@ impl ProxyConfig {
                 if let Some(flag) = provider.preserve_api_base {
                     preserve_api_base = flag;
                 }
-                extra_headers.extend(provider.extra_headers);
             }
         }
 
@@ -225,9 +228,10 @@ impl ProxyConfig {
         let client_certificate =
             client_certificate_config(client_cert, client_key, client_key_passphrase);
 
-        let oidc_enabled = std::env::var("VIBE_CLI_OIDC_ENABLED")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+        let oidc_enabled = oidc_rollout_enabled(
+            &std::env::var("VIBE_CLI_OIDC_ENABLED").unwrap_or_default(),
+            cfg!(windows),
+        );
 
         let accounts_file = default_accounts_file_path(&vibe_home);
         let ui_dir = std::env::var_os("MISERABLE_PROXY_UI_DIR")
@@ -286,6 +290,14 @@ pub fn mistral_vibe_user_agent() -> String {
     format!("mistral-client-python/Mistral-Vibe/{VIBE_VERSION}")
 }
 
+fn oidc_rollout_enabled(value: &str, windows: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" => !windows,
+        "0" | "false" | "no" | "off" => false,
+        _ => true,
+    }
+}
+
 fn override_from_env(value: &mut Option<String>, name: &str) {
     if let Some(env) = std::env::var_os(name) {
         *value = Some(env.to_string_lossy().into_owned());
@@ -318,7 +330,10 @@ fn client_certificate_config(
         }
         return None;
     };
-    for (name, path) in [("client_cert", Some(cert.as_str())), ("client_key", key.as_deref())] {
+    for (name, path) in [
+        ("client_cert", Some(cert.as_str())),
+        ("client_key", key.as_deref()),
+    ] {
         if path.is_some_and(|path| !expand_home(path).is_absolute()) {
             tracing::warn!("{name} is a relative path, which resolves against the folder the proxy was started from, not the config file. Use an absolute path.");
         }
@@ -425,17 +440,216 @@ struct VibeProviderToml {
     preserve_api_base: Option<bool>,
     #[serde(default)]
     extra_headers: HashMap<String, String>,
+    #[serde(default)]
+    env_http_headers: HashMap<String, String>,
+}
+
+impl VibeProviderToml {
+    fn resolved_headers(
+        &self,
+        mut get_env: impl FnMut(&str) -> Option<String>,
+    ) -> HashMap<String, String> {
+        let mut headers = self.extra_headers.clone();
+        for (name, var) in &self.env_http_headers {
+            let valid_var = var
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                && var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid_var || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
+                tracing::warn!(header = %name, "Ignoring invalid env_http_headers mapping");
+                continue;
+            }
+            let Some(value) = get_env(var) else { continue };
+            let value = value.trim_matches([' ', '\t']);
+            if value.is_empty() {
+                continue;
+            }
+            if !value
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t'))
+            {
+                tracing::warn!(header = %name, "Ignoring invalid env_http_headers value");
+                continue;
+            }
+            headers.retain(|key, _| !key.eq_ignore_ascii_case(name));
+            headers.insert(name.clone(), value.to_owned());
+        }
+        headers
+    }
 }
 
 fn load_vibe_config_toml(vibe_home: &Path) -> Option<VibeConfigToml> {
-    let path = vibe_home.join("config.toml");
-    let raw = std::fs::read_to_string(path).ok()?;
-    toml::from_str(&raw).ok()
+    let mut paths: Vec<_> = std::fs::read_dir(vibe_home.join("config.d"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|ext| ext == "toml")
+                && path
+                    .file_name()
+                    .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
+                && path.is_file()
+        })
+        .collect();
+    paths.sort_unstable();
+    paths.push(vibe_home.join("config.toml"));
+
+    let mut config = toml::Table::new();
+    for path in paths {
+        let Ok(raw) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(layer) = decode_vibe_toml(&raw).and_then(|raw| raw.parse::<toml::Table>().ok())
+        else {
+            tracing::warn!(path = %path.display(), "Ignoring unreadable Vibe TOML");
+            continue;
+        };
+        merge_vibe_config(&mut config, layer);
+    }
+    config.try_into().ok()
+}
+
+fn merge_vibe_config(target: &mut toml::Table, layer: toml::Table) {
+    use toml::Value;
+    for (key, value) in layer {
+        match (target.get_mut(&key), value) {
+            (Some(Value::Array(existing)), Value::Array(update)) if key == "providers" => {
+                for provider in update {
+                    let name = provider.get("name").and_then(Value::as_str);
+                    let current = existing
+                        .iter_mut()
+                        .find(|p| name.is_some() && p.get("name").and_then(Value::as_str) == name);
+                    if let Some(current) = current {
+                        *current = provider;
+                    } else {
+                        existing.push(provider);
+                    }
+                }
+            }
+            (_, value) => {
+                target.insert(key, value);
+            }
+        }
+    }
+}
+
+fn decode_vibe_toml(raw: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    // UTF-32LE shares its first two BOM bytes with UTF-16LE.
+    match raw {
+        [0xff, 0xfe, 0, 0, rest @ ..] => decode_utf32(rest, u32::from_le_bytes).map(Into::into),
+        [0, 0, 0xfe, 0xff, rest @ ..] => decode_utf32(rest, u32::from_be_bytes).map(Into::into),
+        [0xff, 0xfe, rest @ ..] => String::from_utf16le(rest).ok().map(Into::into),
+        [0xfe, 0xff, rest @ ..] => String::from_utf16be(rest).ok().map(Into::into),
+        _ => std::str::from_utf8(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
+            .ok()
+            .map(Into::into),
+    }
+}
+
+fn decode_utf32(raw: &[u8], read: fn([u8; 4]) -> u32) -> Option<String> {
+    let (units, remainder) = raw.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    units
+        .iter()
+        .map(|&unit| char::from_u32(read(unit)))
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_vibe_config_with_unicode_byte_order_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = r#"vibe_base_url = "https://example.com/🦀""#;
+        let utf16_le = toml.encode_utf16().flat_map(u16::to_le_bytes);
+        let utf16_be = toml.encode_utf16().flat_map(u16::to_be_bytes);
+        let utf32_le = toml.chars().flat_map(|ch| u32::from(ch).to_le_bytes());
+        let utf32_be = toml.chars().flat_map(|ch| u32::from(ch).to_be_bytes());
+        for bytes in [
+            toml.as_bytes().to_vec(),
+            [0xef, 0xbb, 0xbf].into_iter().chain(toml.bytes()).collect(),
+            [0xff, 0xfe].into_iter().chain(utf16_le).collect(),
+            [0xfe, 0xff].into_iter().chain(utf16_be).collect(),
+            [0xff, 0xfe, 0, 0].into_iter().chain(utf32_le).collect(),
+            [0, 0, 0xfe, 0xff].into_iter().chain(utf32_be).collect(),
+        ] {
+            std::fs::write(dir.path().join("config.toml"), &bytes).unwrap();
+            let cfg = load_vibe_config_toml(dir.path()).expect("valid Vibe config");
+            assert_eq!(cfg.vibe_base_url.as_deref(), Some("https://example.com/🦀"));
+        }
+    }
+
+    #[test]
+    fn provider_headers_use_valid_env_values_over_case_insensitive_static_matches() {
+        let provider: VibeProviderToml = toml::from_str(
+            "extra_headers = { X-Tenant = 'static', x-optional = 'fallback' }\n             env_http_headers = { x-tenant = 'TENANT', x-optional = 'MISSING', x-bad = 'BAD', 'bad name' = 'TENANT' }",
+        )
+        .unwrap();
+        let headers = provider.resolved_headers(|name| match name {
+            "TENANT" => Some("\t project\t9 \t".to_owned()),
+            "BAD" => Some("injected\nheader".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            headers,
+            HashMap::from([
+                ("x-tenant".to_owned(), "project\t9".to_owned()),
+                ("x-optional".to_owned(), "fallback".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn merges_user_config_fragments_in_order_before_main_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let fragments = dir.path().join("config.d");
+        std::fs::create_dir(&fragments).unwrap();
+        std::fs::write(
+            fragments.join("20-second.toml"),
+            "enable_builtin_models = false",
+        )
+        .unwrap();
+        std::fs::write(fragments.join("10-first.toml"), "enable_builtin_models = true\n[[providers]]\nname = 'mistral'\napi_base = 'https://api.eu.mistral.ai/v1'\nextra_headers = { x-region = 'eu' }").unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[[providers]]\nname = 'mistral'\nextra_headers = { x-project = 'main' }",
+        )
+        .unwrap();
+        let cfg = load_vibe_config_toml(dir.path()).unwrap();
+        assert_eq!(cfg.enable_builtin_models, Some(false));
+        assert_eq!(cfg.providers.len(), 1);
+        assert!(cfg.providers[0].api_base.is_none());
+        assert!(!cfg.providers[0].extra_headers.contains_key("x-region"));
+        assert_eq!(
+            cfg.providers[0]
+                .extra_headers
+                .get("x-project")
+                .map(String::as_str),
+            Some("main")
+        );
+    }
+
+    #[test]
+    fn oidc_rollout_defaults_off_only_on_windows() {
+        for (value, windows, other) in [
+            ("", false, true),
+            ("  ", false, true),
+            ("1", true, true),
+            (" OFF ", false, false),
+            ("no", false, false),
+            ("false", false, false),
+            ("0", false, false),
+        ] {
+            assert_eq!(oidc_rollout_enabled(value, true), windows);
+            assert_eq!(oidc_rollout_enabled(value, false), other);
+        }
+    }
 
     #[test]
     fn server_origin_strips_version_prefix() {
@@ -476,7 +690,7 @@ mod tests {
     fn user_agent_matches_mistral_vibe() {
         assert_eq!(
             mistral_vibe_user_agent(),
-            "mistral-client-python/Mistral-Vibe/3.2.0"
+            "mistral-client-python/Mistral-Vibe/3.2.3"
         );
     }
 }

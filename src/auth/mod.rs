@@ -6,6 +6,7 @@ pub mod browser_sign_in;
 pub mod dotenv;
 pub mod keyring;
 pub mod oidc;
+mod oidc_store;
 pub mod whoami;
 
 use std::fmt;
@@ -234,11 +235,30 @@ fn saved_auth_mechanism(config: &ProxyConfig) -> Option<AuthMechanism> {
         .map(|saved| saved.mechanism)
 }
 
+fn api_key_override(
+    config: &ProxyConfig,
+    get_env: &mut impl FnMut(&str) -> Option<String>,
+) -> bool {
+    config
+        .explicit_api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+        || api_key_mode_requested(get_env)
+        || [VIBE_PROXY_API_ENV_KEY, DEFAULT_MISTRAL_API_ENV_KEY]
+            .into_iter()
+            .any(|name| get_env(name).is_some_and(|key| !key.trim().is_empty()))
+}
+
+fn api_key_mode_requested(get_env: &mut impl FnMut(&str) -> Option<String>) -> bool {
+    get_env("VIBE_AUTH_MECHANISM").is_some_and(|value| value.trim().eq_ignore_ascii_case("api_key"))
+}
+
 fn uses_oidc(config: &ProxyConfig, saved: Option<AuthMechanism>) -> bool {
     config.force_oidc
-        || saved.map_or(config.oidc_enabled, |mode| {
-            matches!(mode, AuthMechanism::Oidc)
-        })
+        || (!api_key_override(config, &mut |name| std::env::var(name).ok())
+            && saved.map_or(config.oidc_enabled, |mode| {
+                matches!(mode, AuthMechanism::Oidc)
+            }))
 }
 
 struct AuthManagerInner {
@@ -266,13 +286,16 @@ impl AuthManager {
             Err(err) if uses_oidc(&config, saved_auth_mechanism(&config)) => return Err(err),
             Err(_) => None,
         };
-        let oidc_manager = oidc_config.map(|oidc_cfg| {
-            oidc::OidcManager::new(
-                oidc_cfg,
-                no_redirect_http_client.clone(),
-                config.user_agent.clone(),
-            )
-        });
+        let oidc_manager = oidc_config
+            .map(|oidc_cfg| {
+                oidc::OidcManager::new(
+                    oidc_cfg,
+                    no_redirect_http_client.clone(),
+                    config.user_agent.clone(),
+                )
+                .with_store(&config.vibe_home, std::env::var("VIBE_TOKEN_STORE").ok())
+            })
+            .transpose()?;
 
         Ok(Self {
             inner: Arc::new(AuthManagerInner {
@@ -291,14 +314,15 @@ impl AuthManager {
     }
 
     /// Resolve a credential for an outbound request to `target_url` in this order:
-    /// 1. Explicit OIDC override or Vibe's saved mechanism (then the OIDC rollout default)
+    /// 1. Explicit `--oidc`, or saved OIDC unless an API key was supplied by CLI/environment
+    ///    or `VIBE_AUTH_MECHANISM=api_key` was set (the proxy is unattended)
     /// 2. Explicit CLI API key (`config.explicit_api_key`)
     /// 3. Process env (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
     /// 4. Custom `config.env_file` (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
     /// 5. `./.env` (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
     /// 6. `$VIBE_HOME/.env` (`MISTRAL_VIBE_API_KEY`, then `MISTRAL_API_KEY`)
     /// 7. OS keyring (`ai.mistral.vibe`, fallback `vibe`: `MISTRAL_API_KEY`, then `MISTRAL_VIBE_API_KEY`)
-    /// 8. Stored OIDC session in OS keyring (`ai.mistral.vibe.oidc`)
+    /// 8. An OIDC session when no mode is saved and API-key mode was not forced
     pub async fn resolve(&self, target_url: &str) -> Result<ResolvedCredential, ProxyError> {
         let cwd_env = std::env::current_dir().ok().map(|d| d.join(".env"));
         self.resolve_with_overrides(
@@ -321,7 +345,9 @@ impl AuthManager {
         let cfg = &self.inner.config;
 
         let saved = saved_auth_mechanism(cfg);
-        if uses_oidc(cfg, saved) {
+        if cfg.force_oidc
+            || (matches!(saved, Some(AuthMechanism::Oidc)) && !api_key_override(cfg, &mut get_env))
+        {
             return self.resolve_oidc(target_url).await;
         }
 
@@ -408,9 +434,17 @@ impl AuthManager {
             }
         }
 
-        // 8. Legacy OIDC fallback only when no mechanism was saved.
-        if saved.is_none() && matches!(keyring::get_oidc_tokens_json().await, Ok(Some(_))) {
-            return self.resolve_oidc(target_url).await;
+        // Do not let the rollout take precedence over existing API keys in files or keyring.
+        if saved.is_none() && !api_key_mode_requested(&mut get_env) {
+            if let Some(oidc) = &self.inner.oidc_manager {
+                match oidc.load_tokens().await {
+                    Ok(Some(_)) => return oidc.resolve(target_url).await,
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::debug!(%err, "No usable OIDC session in automatic credential lookup")
+                    }
+                }
+            }
         }
 
         // 9. Nothing found -> helpful instructions.
@@ -514,25 +548,46 @@ impl AuthManager {
         })
     }
 
-    /// Run interactive CLI OIDC login and store the resulting session in `ai.mistral.vibe.oidc`.
+    /// Run browser OIDC login and save the session in the active Vibe token store.
     pub async fn login_oidc(
         &self,
         open_browser: bool,
         on_url: impl FnOnce(&str),
     ) -> Result<LoginOutcome, ProxyError> {
-        let oidc_mgr = self.oidc_manager()?;
-        let tokens = oidc_mgr.login(open_browser, on_url).await?;
-        self.save_auth_mechanism(AuthMechanism::Oidc);
+        let (tokens, storage_description) = self
+            .oidc_manager()?
+            .login_browser(open_browser, on_url)
+            .await?;
+        self.oidc_login_outcome(tokens, storage_description).await
+    }
+
+    /// Run OIDC device-code login without needing a loopback callback.
+    pub async fn login_oidc_device(
+        &self,
+        open_browser: bool,
+        on_code: impl FnOnce(&str, &str),
+    ) -> Result<LoginOutcome, ProxyError> {
+        let (tokens, storage_description) = self
+            .oidc_manager()?
+            .login_device(open_browser, on_code)
+            .await?;
+        self.oidc_login_outcome(tokens, storage_description).await
+    }
+
+    async fn oidc_login_outcome(
+        &self,
+        tokens: oidc::OidcTokens,
+        storage_description: String,
+    ) -> Result<LoginOutcome, ProxyError> {
+        if !self.oidc_manager()?.uses_memory_store() {
+            self.save_auth_mechanism(AuthMechanism::Oidc);
+        }
         let cred = tokens.to_resolved_credential();
         let whoami = self.best_effort_whoami(&cred).await;
 
         Ok(LoginOutcome {
             kind: CredentialKind::OidcIdToken,
-            storage_description: format!(
-                "OS keyring ({} / {})",
-                keyring::VIBE_OIDC_KEYRING_SERVICE,
-                keyring::VIBE_OIDC_TOKENS_ACCOUNT
-            ),
+            storage_description,
             whoami,
         })
     }
@@ -576,7 +631,7 @@ impl AuthManager {
                 "{\"version\":1,\"mechanism\":\"api_key\",\"source\":\"explicit\"}\n"
             }
             AuthMechanism::Oidc => {
-                "{\"version\":1,\"mechanism\":\"oidc\",\"source\":\"explicit\"}\n"
+                "{\"version\":1,\"mechanism\":\"oidc\",\"source\":\"explicit\",\"ignore_shell_api_key\":true}\n"
             }
         };
         if let Err(err) = dotenv::write_private_file(&path, payload) {
@@ -791,6 +846,52 @@ mod tests {
             .unwrap();
         assert_eq!(resolved.kind, CredentialKind::ApiKey);
         assert_eq!(resolved.bearer_token, "env-key");
+    }
+
+    #[tokio::test]
+    async fn unattended_api_key_overrides_saved_oidc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("auth_mechanism.json"),
+            r#"{"mechanism":"oidc","source":"explicit","ignore_shell_api_key":true}"#,
+        )
+        .unwrap();
+        let resolve = async |flag: Option<&str>, env: &[(&str, &str)]| {
+            let mut cfg = test_config(dir.path().to_owned());
+            cfg.explicit_api_key = flag.map(str::to_owned);
+            AuthManager::new(cfg)
+                .unwrap()
+                .resolve_with_overrides(
+                    "https://api.mistral.ai/v1/models",
+                    |key| {
+                        env.iter()
+                            .find(|(k, _)| *k == key)
+                            .map(|(_, v)| (*v).to_owned())
+                    },
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(
+            resolve(None, &[("MISTRAL_API_KEY", "shell-key")])
+                .await
+                .bearer_token,
+            "shell-key"
+        );
+        assert_eq!(
+            resolve(Some("cli-key"), &[("MISTRAL_API_KEY", "shell-key")])
+                .await
+                .bearer_token,
+            "cli-key"
+        );
+        dotenv::upsert_dotenv_var(&dir.path().join(".env"), "MISTRAL_API_KEY", "file-key").unwrap();
+        assert_eq!(
+            resolve(None, &[("VIBE_AUTH_MECHANISM", "api_key")])
+                .await
+                .bearer_token,
+            "file-key"
+        );
     }
 
     #[tokio::test]
